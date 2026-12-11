@@ -165,6 +165,9 @@ inline constexpr Steinberg::Vst::ParamID kControlIds[] = {
     kSlimId,
     kCalibrateInputId,
     kInputCalibrationLevelId,
+    // Appended, not placed by kToneStackOnId: a port's index is how a host
+    // connects it, so every earlier control keeps the index it shipped with.
+    kCabToggleId,
 };
 inline constexpr int kControlInCount =
     static_cast<int>(sizeof(kControlIds) / sizeof(kControlIds[0]));
@@ -177,6 +180,7 @@ inline constexpr int kControlInCount =
 inline constexpr Steinberg::Vst::ParamID kFeedbackIds[] = {
     kInputMeterId,
     kOutputMeterId,
+    kOutputMeterRightId,
 };
 inline constexpr int kFeedbackCount =
     static_cast<int>(sizeof(kFeedbackIds) / sizeof(kFeedbackIds[0]));
@@ -224,7 +228,7 @@ struct ControlSpec {
 
 inline constexpr ControlSpec kControlSpecs[kControlInCount] = {
     {kBypassId, 0.0, 1.0, 1, 0.0},
-    {kInputGainId, ranges::kGainMin, ranges::kGainMax, 0, ranges::kGainDefault},
+    {kInputGainId, ranges::kInputGainMin, ranges::kInputGainMax, 0, ranges::kGainDefault},
     {kOutputGainId, ranges::kGainMin, ranges::kGainMax, 0, ranges::kGainDefault},
     {kNoiseGateThresholdId, ranges::kNgMin, ranges::kNgMax, 0, ranges::kNgDefault},
 
@@ -242,6 +246,7 @@ inline constexpr ControlSpec kControlSpecs[kControlInCount] = {
     {kSlimId, 0.0, 1.0, 0, 0.0},
     {kCalibrateInputId, 0.0, 1.0, 1, 0.0},
     {kInputCalibrationLevelId, ranges::kCalMin, ranges::kCalMax, 0, ranges::kCalDefault},
+    {kCabToggleId, 0.0, 1.0, 1, 1.0},
 };
 
 inline constexpr ControlSpec controlSpec(int port)
@@ -280,9 +285,9 @@ inline double controlPlain(const ControlSpec &spec, double norm)
 // --- state -----------------------------------------------------------------
 //
 // The VST3 state blob is stored whole, under one key, and it is the authority
-// for everything: the thirteen controls, the output section, and the model and
+// for everything: the fourteen controls, the output section, and the model and
 // IR paths. There is no second state format, so a project saved by either build
-// is read by the same reader that already handles three state versions.
+// is read by the same reader that already handles four state versions.
 //
 // state:mapPath is layered ON TOP of that rather than replacing it, because it
 // is the one thing the VST3 format cannot do: a host that moves or archives a

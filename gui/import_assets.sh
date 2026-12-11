@@ -12,9 +12,13 @@
 #
 #   * The seven RASTER LAYERS carry the panel's visual identity (textured
 #     backdrop, line overlay, knob face, file-row / meter / input-level
-#     backgrounds, switch handle) and have no vector source. They are imported
-#     preferring the @2x master for crispness, and converted to PNG32 because
-#     Cairo reads PNG only (Background upstream is a .jpg).
+#     backgrounds, switch handle) and have no vector source. Each is imported
+#     at all three of the original's resolutions -- <name>.png, <name>@2x.png
+#     and <name>@3x.png -- because the editor chooses among them by the
+#     screen's scale exactly as the original does, and places the art by the
+#     chosen file's own size (the files are not exact multiples of each other).
+#     They are converted to PNG32 because Cairo reads PNG only; Background is
+#     a .jpg upstream, and is decoded once here, losslessly from then on.
 #
 # Everything else — knob pointers and arcs, meter fills, switch state, text —
 # is drawn in code, exactly as the original does.
@@ -41,23 +45,19 @@ fi
     exit 1
 }
 
-src() { # src <basename> -> preferred source path (@2x if present, else 1x)
-    if [ -f "$NAM_UPSTREAM/$1@2x.png" ]; then
-        echo "$NAM_UPSTREAM/$1@2x.png"
-    elif [ -f "$NAM_UPSTREAM/$1@2x.jpg" ]; then
-        echo "$NAM_UPSTREAM/$1@2x.jpg"
-    elif [ -f "$NAM_UPSTREAM/$1.png" ]; then
-        echo "$NAM_UPSTREAM/$1.png"
-    else
-        echo "$NAM_UPSTREAM/$1.jpg"
-    fi
-}
-
-raster() { # raster <upstream-basename>
-    s=$(src "$1")
-    [ -f "$s" ] || { echo "MISSING: $1 (looked near $NAM_UPSTREAM)" >&2; exit 1; }
-    "$IM" "$s" -strip PNG32:"$OUT/$1.png"
-    echo "  $1.png  <-  $(basename "$s")"
+raster() { # raster <upstream-basename> : the 1x, @2x and @3x files
+    for suffix in "" "@2x" "@3x"; do
+        if [ -f "$NAM_UPSTREAM/$1$suffix.png" ]; then
+            s="$NAM_UPSTREAM/$1$suffix.png"
+        elif [ -f "$NAM_UPSTREAM/$1$suffix.jpg" ]; then
+            s="$NAM_UPSTREAM/$1$suffix.jpg"
+        else
+            echo "MISSING: $1$suffix (looked in $NAM_UPSTREAM)" >&2
+            exit 1
+        fi
+        "$IM" "$s" -strip PNG32:"$OUT/$1$suffix.png"
+        echo "  $1$suffix.png  <-  $(basename "$s")"
+    done
 }
 
 icon() { # icon <upstream-basename> : copy the original SVG verbatim
@@ -69,7 +69,7 @@ icon() { # icon <upstream-basename> : copy the original SVG verbatim
 
 echo "Importing NAM art from: $NAM_UPSTREAM"
 
-echo "Raster layers (@2x preferred, -> PNG32):"
+echo "Raster layers (1x, @2x and @3x, -> PNG32):"
 raster Background
 raster Lines
 raster KnobBackground

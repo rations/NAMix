@@ -82,7 +82,7 @@ target_compile_options(NamGfx PRIVATE -Wall)
 
 # ---------------------------------------------------------------------------
 # NAM DSP core as a static library, linked --whole-archive: each network
-# architecture (WaveNet, LSTM, ConvNet) self-registers via a file-scope static
+# architecture (WaveNet, LSTM, ConvNet, Linear, Sequential) self-registers via a file-scope static
 # initialiser, and the linker would otherwise drop those object files from the
 # plug-in .so, breaking model loading at runtime.
 # ---------------------------------------------------------------------------
@@ -93,17 +93,19 @@ add_library(NamDsp STATIC
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/convnet.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/dsp.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/get_dsp.cpp
+    ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/linear.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/lstm.cpp
+    ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/nam_file.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/ring_buffer.cpp
+    ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/sequential.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/util.cpp
+    ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/wav.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/wavenet/model.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/wavenet/a2_fast.cpp
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM/wavenet/slimmable.cpp
     ${NAMIX_ROOT}/AudioDSPTools/dsp/dsp.cpp
-    ${NAMIX_ROOT}/AudioDSPTools/dsp/ImpulseResponse.cpp
     ${NAMIX_ROOT}/AudioDSPTools/dsp/NoiseGate.cpp
     ${NAMIX_ROOT}/AudioDSPTools/dsp/RecursiveLinearFilter.cpp
-    ${NAMIX_ROOT}/AudioDSPTools/dsp/wav.cpp
     ${NAMIX_ROOT}/deps/tonestack/ToneStack.cpp
 )
 
@@ -120,7 +122,10 @@ target_compile_definitions(NamDsp PUBLIC NAM_ENABLE_A2_FAST)
 # Unconditional: on x86 the typedef can never fire, so a gate would buy nothing.
 target_compile_definitions(NamDsp PUBLIC WDL_ALLOW_UNSIGNED_DEFAULT_CHAR)
 
-target_include_directories(NamDsp PUBLIC
+# SYSTEM: these are upstream trees, compiled as-is. Their headers reach our
+# translation units (resamplingnam.h pulls in the resampler), and warnings in
+# them are upstream's to fix, not ours; -Wall stays on for the code we own.
+target_include_directories(NamDsp SYSTEM PUBLIC
     ${NAMIX_ROOT}/NeuralAmpModelerCore
     ${NAMIX_ROOT}/NeuralAmpModelerCore/NAM
     ${NAMIX_ROOT}/NeuralAmpModelerCore/Dependencies/nlohmann
@@ -197,15 +202,6 @@ smtg_target_add_plugin_resources(NAMix
 target_compile_features(NAMix PUBLIC cxx_std_17)
 target_compile_options(NAMix PRIVATE -ffast-math -Wall)
 
-# AudioDSPTools' ResamplingContainer.h has an injected-class-name alias
-# ("using LanczosResampler = LanczosResampler<...>") that GCC rejects outright
-# while Clang accepts it. It reaches only this translation unit, via
-# resamplingnam.h, so the relaxation is scoped to that file rather than to the
-# whole target.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set_source_files_properties(${NAMIX_ROOT}/src/namprocessor.cpp
-        PROPERTIES COMPILE_OPTIONS -fpermissive)
-endif()
 target_include_directories(NAMix PRIVATE ${NAMIX_ROOT}/src)
 
 target_link_libraries(NAMix
@@ -325,6 +321,8 @@ if(NAMIX_LV2_FOUND)
     target_link_libraries(namix_lv2_ui PRIVATE sdk NamGfx PkgConfig::CAIROX11)
     target_compile_features(namix_lv2_ui PRIVATE cxx_std_17)
     target_compile_options(namix_lv2_ui PRIVATE -ffast-math -Wall)
+    # The About box names the format it runs as; this build is the LV2 one.
+    target_compile_definitions(namix_lv2_ui PRIVATE NAMIX_LV2_UI)
 
     # The bundle's file names are fixed by the TTL the generator writes, so the
     # usual lib<name>.so would leave a manifest naming a binary that is not

@@ -542,7 +542,7 @@ void NamixUi::portEvent(std::uint32_t port, std::uint32_t size, std::uint32_t fo
             return;
         }
         if (port >= kPortFeedbackFirst && port < kPortLatency) {
-            // The two meters. These reach the UI only because the bundle asks for them with
+            // The meters. These reach the UI only because the bundle asks for them with
             // ui:portNotification — the UI extension says a host calls port_event for control
             // INPUTS by default, and without those declarations this block would never run while
             // everything else worked. They are already normalized: the processor publishes them

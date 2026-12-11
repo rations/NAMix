@@ -74,6 +74,12 @@ bool JackClient::open(const char *clientName, Vst::IAudioProcessor *processor,
     mProcessData.symbolicSampleSize = Vst::kSample32;
     mProcessData.inputParameterChanges = &mInputChanges;
     mProcessData.outputParameterChanges = &mOutputChanges;
+    // Pre-size both lists here, off the RT thread: ParameterChanges starts
+    // empty and addParameterData() grows it with a heap allocation. Inputs: at
+    // most every automatable parameter in one block; outputs: the three meter
+    // bars.
+    mInputChanges.setMaxParameters(32);
+    mOutputChanges.setMaxParameters(3);
 
     if (jack_set_process_callback(mClient, processTrampoline, this) != 0) {
         fprintf(stderr, "NAMix: cannot install the JACK process callback\n");
@@ -182,6 +188,9 @@ void JackClient::publishMeters()
                 break;
             case kOutputMeterId:
                 mOutputMeter.store(value, std::memory_order_relaxed);
+                break;
+            case kOutputMeterRightId:
+                mOutputMeterRight.store(value, std::memory_order_relaxed);
                 break;
             default:
                 break;
@@ -300,6 +309,13 @@ int JackClient::process(jack_nframes_t nframes)
         mProcessData.numSamples = n;
 
         mProcessor->process(mProcessData);
+
+        // The original's standalone build (APP_API) clamps its output to
+        // [-1, 1] so an audio interface never receives an out-of-range sample;
+        // the plug-in builds leave the level to whatever follows them.
+        for (float *o : {outL + done, outR + done})
+            for (int32 i = 0; i < n; ++i)
+                o[i] = std::clamp(o[i], -1.0f, 1.0f);
 
         publishMeters();
         // The queued edits belong to the top of the JACK block, not to every

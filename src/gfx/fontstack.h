@@ -20,6 +20,20 @@ namespace NAMix
 {
 
 //------------------------------------------------------------------------
+// A face's vertical metrics in the form the original's text renderer uses
+// them. NanoVG's font stash sizes text by PIXEL HEIGHT -- a 17 px label is 17
+// px from the hhea ascent to the hhea descent -- where cairo sizes it by the
+// em, so `emPerHeight` converts one to the other. The two vertical metrics are
+// normalised to that same height, as the font stash keeps them, so a baseline
+// is `size * ascender` below the top of a line.
+struct FontMetrics {
+    double ascender = 0.8;    // hhea ascent / (ascent - descent)
+    double descender = -0.2;  // hhea descent / (ascent - descent); negative
+    double lineHeight = 1.0;  // (ascent - descent + line gap) / (ascent - descent)
+    double emPerHeight = 1.0; // units per em / (ascent - descent)
+};
+
+//------------------------------------------------------------------------
 class FontStack
 {
 public:
@@ -41,6 +55,14 @@ public:
     {
         return mBody;
     }
+    const FontMetrics &titleMetrics() const
+    {
+        return mTitleMetrics;
+    }
+    const FontMetrics &bodyMetrics() const
+    {
+        return mBodyMetrics;
+    }
 
 private:
     // Returns a cairo face that OWNS the FT_Face behind it and a reference to the FreeType
@@ -50,6 +72,10 @@ private:
 
     cairo_font_face_t *mTitle = nullptr;
     cairo_font_face_t *mBody = nullptr;
+    // The defaults stand for a face that fell back to a toy font, whose real
+    // metrics cairo does not expose; text still lands close to its line.
+    FontMetrics mTitleMetrics;
+    FontMetrics mBodyMetrics;
 
     // Observers, NOT owners: the FT_Face belongs to the cairo font face above and is freed by
     // cairo, which may be long after this object dies. Never FT_Done_Face these.

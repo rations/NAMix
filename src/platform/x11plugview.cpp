@@ -7,6 +7,7 @@
 #include <cairo/cairo-xlib.h>
 
 #include <X11/Xutil.h>
+#include <X11/cursorfont.h>
 #include <X11/keysym.h>
 
 #include <atomic>
@@ -23,8 +24,8 @@ namespace Steinberg
 
 namespace
 {
-// ~30 Hz, matching the original plug-in's meter refresh.
-constexpr Linux::TimerInterval kTimerMs = 33;
+// 60 Hz, the original plug-in's frame rate (PLUG_FPS 60 in its config.h).
+constexpr Linux::TimerInterval kTimerMs = 16;
 
 // X wheel events arrive as presses of buttons 4 (up) and 5 (down).
 constexpr unsigned int kWheelUp = 4;
@@ -37,13 +38,18 @@ constexpr unsigned long kXEmbedMapped = 1UL << 0;
 
 // How many timer ticks to wait for an embedder to map us before doing it
 // ourselves (see ensureMapped).
-constexpr int kMapFallbackTicks = 6; // ~200 ms at 33 ms
+constexpr int kMapFallbackTicks = 12; // ~200 ms at 16 ms
 
 // One trace summary line per ~1 s, and the threshold above which a repaint is
 // interesting enough to log on its own (i.e. the editor was quiet and then
 // something woke it up).
-constexpr unsigned long kSummaryTicks = 30;
-constexpr unsigned long kQuietRedrawTicks = 15;
+constexpr unsigned long kSummaryTicks = 60;
+constexpr unsigned long kQuietRedrawTicks = 30;
+
+// How far a locked pointer may wander from where the lock began before it is
+// put back. Putting it back after every pixel would cost a round trip per
+// event for nothing; this keeps it well inside any window.
+constexpr int kLockSlack = 40;
 
 // Two presses of one button count as a double-click when the second follows
 // within this many milliseconds and this many pixels of the first. X itself
@@ -95,6 +101,18 @@ int16 virtualKeyFromKeySym(KeySym sym)
         case XK_End:
         case XK_KP_End:
             return KEY_END;
+        case XK_Up:
+        case XK_KP_Up:
+            return KEY_UP;
+        case XK_Down:
+        case XK_KP_Down:
+            return KEY_DOWN;
+        case XK_Prior:
+        case XK_KP_Prior:
+            return KEY_PAGEUP;
+        case XK_Next:
+        case XK_KP_Next:
+            return KEY_PAGEDOWN;
         default:
             return 0;
     }
@@ -598,6 +616,13 @@ void X11PlugView::closeWindow()
     }
     if (mDisplay) {
         trace("closeWindow: destroying 0x%lx", mWindow);
+        for (::Cursor *c : {&mCursorHand, &mCursorSize, &mCursorHidden}) {
+            if (*c != None)
+                XFreeCursor(mDisplay, *c);
+            *c = None;
+        }
+        mPointerShape = PointerShape::Arrow;
+        mPointerLocked = false;
         if (mWindow) {
             XDestroyWindow(mDisplay, mWindow);
             mWindow = 0;
@@ -763,7 +788,7 @@ void X11PlugView::drainEvents()
                         break;
                     XNextEvent(mDisplay, &latest);
                 }
-                onMouseMove(latest.xmotion.x, latest.xmotion.y, pointerMods(latest.xmotion.state));
+                handleMotion(latest.xmotion.x, latest.xmotion.y, latest.xmotion.state);
                 break;
             }
 
@@ -781,7 +806,13 @@ void X11PlugView::drainEvents()
                 KeySym sym = NoSymbol;
                 const int n = XLookupString(&ke, text, sizeof(text) - 1, &sym, nullptr);
                 const unsigned char byte = (n >= 1) ? static_cast<unsigned char>(text[0]) : 0;
-                const char16 ch = (byte >= 0x20 && byte < 0x7F) ? static_cast<char16>(byte) : 0;
+                char16 ch = (byte >= 0x20 && byte < 0x7F) ? static_cast<char16>(byte) : 0;
+                // With Ctrl held XLookupString answers with a control
+                // character (Ctrl+A is 0x01). Pass the key's own character
+                // instead, as a host does, so a text field can tell Ctrl+A
+                // from no key at all. Latin-1 keysyms equal their character.
+                if (ch == 0 && (ke.state & ControlMask) && sym >= 0x20 && sym < 0x7F)
+                    ch = static_cast<char16>(sym);
                 // KeyModifier's own mapping (pluginterfaces/base/keycodes.h):
                 // kCommandKey is "Windows: ctrl key" and kControlKey is
                 // "Windows: win key", so ControlMask is kCommandKey here and
@@ -823,6 +854,168 @@ void X11PlugView::drainEvents()
                 break;
         }
     }
+}
+
+//------------------------------------------------------------------------
+void X11PlugView::handleMotion(int x, int y, unsigned int state)
+{
+    if (!mPointerLocked) {
+        onMouseMove(x, y, pointerMods(state));
+        return;
+    }
+    mLockVirtualX += x - mLockLastX;
+    mLockVirtualY += y - mLockLastY;
+    mLockLastX = x;
+    mLockLastY = y;
+    onMouseMove(mLockVirtualX, mLockVirtualY, pointerMods(state));
+
+    if (std::abs(x - mLockAnchorX) <= kLockSlack && std::abs(y - mLockAnchorY) <= kLockSlack)
+        return;
+    // Put the pointer back. The warp produces a motion event of its own, and
+    // more may be queued behind it, so after a round trip the queued motion is
+    // dropped and the pointer's real position read back -- which is also what
+    // keeps this right where a warp is refused (XWayland does not let a client
+    // move the pointer): the pointer then simply stays where it is.
+    XWarpPointer(mDisplay, None, mWindow, 0, 0, 0, 0, mLockAnchorX, mLockAnchorY);
+    XSync(mDisplay, False);
+    XEvent dropped;
+    while (XCheckTypedWindowEvent(mDisplay, mWindow, MotionNotify, &dropped)) {
+    }
+    ::Window root = 0, child = 0;
+    int rootX = 0, rootY = 0, winX = 0, winY = 0;
+    unsigned int mask = 0;
+    if (XQueryPointer(mDisplay, mWindow, &root, &child, &rootX, &rootY, &winX, &winY, &mask)) {
+        mLockLastX = winX;
+        mLockLastY = winY;
+    }
+}
+
+//------------------------------------------------------------------------
+void X11PlugView::lockPointer(bool lock)
+{
+    if (!mDisplay || !mWindow || lock == mPointerLocked)
+        return;
+    ::Window root = 0, child = 0;
+    int rootX = 0, rootY = 0, winX = 0, winY = 0;
+    unsigned int mask = 0;
+    if (lock) {
+        if (!XQueryPointer(mDisplay, mWindow, &root, &child, &rootX, &rootY, &winX, &winY, &mask))
+            return; // the pointer is on another screen: nothing to lock
+        mPointerLocked = true;
+        mLockAnchorX = mLockLastX = mLockVirtualX = winX;
+        mLockAnchorY = mLockLastY = mLockVirtualY = winY;
+        return;
+    }
+    mPointerLocked = false;
+    XWarpPointer(mDisplay, None, mWindow, 0, 0, 0, 0, mLockAnchorX, mLockAnchorY);
+    XFlush(mDisplay);
+}
+
+//------------------------------------------------------------------------
+void X11PlugView::setCursor(PointerShape shape)
+{
+    if (!mDisplay || !mWindow || shape == mPointerShape)
+        return;
+    ::Cursor cursor = None;
+    switch (shape) {
+        case PointerShape::Arrow:
+            break; // None: inherit the host's cursor, as the window did from the start
+        case PointerShape::Hand:
+            if (mCursorHand == None)
+                mCursorHand = XCreateFontCursor(mDisplay, XC_hand2);
+            cursor = mCursorHand;
+            break;
+        case PointerShape::SizeNWSE:
+            if (mCursorSize == None)
+                mCursorSize = XCreateFontCursor(mDisplay, XC_bottom_right_corner);
+            cursor = mCursorSize;
+            break;
+        case PointerShape::Hidden:
+            if (mCursorHidden == None) {
+                // A one-pixel cursor whose mask is empty: nothing is drawn.
+                static const char kEmpty[1] = {0};
+                const Pixmap blank = XCreateBitmapFromData(mDisplay, mWindow, kEmpty, 1, 1);
+                if (blank != None) {
+                    XColor black = {};
+                    mCursorHidden =
+                        XCreatePixmapCursor(mDisplay, blank, blank, &black, &black, 0, 0);
+                    XFreePixmap(mDisplay, blank);
+                }
+            }
+            cursor = mCursorHidden;
+            break;
+    }
+    if (shape != PointerShape::Arrow && cursor == None)
+        return; // the server could not make it; keep the current one
+    if (cursor == None)
+        XUndefineCursor(mDisplay, mWindow);
+    else
+        XDefineCursor(mDisplay, mWindow, cursor);
+    XFlush(mDisplay);
+    mPointerShape = shape;
+}
+
+//------------------------------------------------------------------------
+bool X11PlugView::requestResize(int width, int height)
+{
+    if (!plugFrame || width <= 0 || height <= 0)
+        return false;
+    ViewRect wanted(0, 0, width, height);
+    return plugFrame->resizeView(this, &wanted) == kResultTrue;
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API X11PlugView::onSize(ViewRect *newSize)
+{
+    if (!newSize || newSize->getWidth() <= 0 || newSize->getHeight() <= 0)
+        return kInvalidArgument;
+    const bool changed =
+        newSize->getWidth() != rect.getWidth() || newSize->getHeight() != rect.getHeight();
+    CPluginView::onSize(newSize);
+    if (!changed || !mDisplay || !mWindow)
+        return kResultTrue;
+
+    const int w = newSize->getWidth(), h = newSize->getHeight();
+    trace("onSize: %dx%d", w, h);
+    XResizeWindow(mDisplay, mWindow, static_cast<unsigned>(w), static_cast<unsigned>(h));
+    XFlush(mDisplay);
+    if (!resizeSurfaces(w, h))
+        return kResultFalse;
+    onResized(w, h);
+    mDirty = true;
+    return kResultTrue;
+}
+
+bool X11PlugView::resizeSurfaces(int width, int height)
+{
+    if (!mTarget)
+        return false;
+    cairo_xlib_surface_set_size(mTarget, width, height);
+    cairo_surface_t *buffer = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    if (cairo_surface_status(buffer) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(buffer);
+        fprintf(stderr, "NAMix: cannot resize the editor drawing surface to %dx%d\n", width,
+                height);
+        return false;
+    }
+    if (mBuffer)
+        cairo_surface_destroy(mBuffer);
+    mBuffer = buffer;
+    return true;
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API X11PlugView::setContentScaleFactor(ScaleFactor factor)
+{
+    if (!(factor > 0.0f) || factor > 8.0f)
+        return kInvalidArgument;
+    if (factor == mContentScale)
+        return kResultOk;
+    trace("setContentScaleFactor: %.3f", static_cast<double>(factor));
+    mContentScale = factor;
+    onContentScaleChanged(factor);
+    mDirty = true;
+    return kResultOk;
 }
 
 //------------------------------------------------------------------------

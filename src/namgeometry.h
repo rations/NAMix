@@ -68,16 +68,18 @@ constexpr ToggleSpec kToggles[kToggleCount] = {
     {kToneStackOnId, 342, 250, "EQ"},
 };
 
-// --- File rows (model / IR) ---
+// --- File rows (model / cab) ---
 struct FileRow {
     int x, y, w, h;
     const char *placeholder;
-    const char *ext; // file-panel filter (no dot)
+    const char *ext; // file-panel filter: extensions without the dot, space-separated
 };
 // Rows are 400 px wide, centered in the content area (x[100,500]) — the exact
 // original geometry (fileWidth 200 -> 2*200 centered), matching the Linux port.
 constexpr FileRow kModelRow = {100, 309, 400, 30, "Select model...", "nam"};
-constexpr FileRow kIrRow = {100, 347, 400, 30, "Select IR...", "wav"};
+// The cab row takes a .wav impulse response or a .nam cab model, as the
+// original's does from v0.8.
+constexpr FileRow kIrRow = {100, 347, 400, 30, "Select cab...", "wav nam"};
 
 // --- Level meters (input / output) ---
 struct MeterRect {
@@ -98,7 +100,7 @@ constexpr int kSettingsX = 120, kSettingsY = 66, kSettingsW = 360, kSettingsH = 
 constexpr int kSlimIconX = 520, kSlimIconY = 314, kSlimIconW = 40, kSlimIconH = 20;
 constexpr int kSlimKnobCX = 300, kSlimKnobCY = 186, kSlimKnobR = 42;
 
-// --- Status icons to the left of the file rows (model amp icon / IR on-off) ---
+// --- Status icons to the left of the file rows (model amp icon / cab on-off switch) ---
 constexpr int kRowIconCX = 74; // center x of the left-of-row status icon
 
 } // namespace geo

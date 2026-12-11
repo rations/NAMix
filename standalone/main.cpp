@@ -22,6 +22,7 @@
 #include "public.sdk/source/vst/hosting/hostclasses.h"
 #include "public.sdk/source/vst/hosting/module.h"
 #include "public.sdk/source/vst/hosting/plugprovider.h"
+#include "public.sdk/source/vst/utility/stringconvert.h"
 #include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
@@ -219,6 +220,7 @@ public:
             return;
         mController->setParamNormalized(NAMix::kInputMeterId, mJack.inputMeter());
         mController->setParamNormalized(NAMix::kOutputMeterId, mJack.outputMeter());
+        mController->setParamNormalized(NAMix::kOutputMeterRightId, mJack.outputMeterRight());
     }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void **obj) SMTG_OVERRIDE
@@ -288,6 +290,19 @@ static std::string findBundle()
 }
 
 //------------------------------------------------------------------------
+// The SDK's host application under NAMix's own name, which the plug-in reads
+// to know it is running in its standalone (see kStandaloneHostName).
+class StandaloneHostApplication : public Vst::HostApplication
+{
+public:
+    tresult PLUGIN_API getName(Vst::String128 name) override
+    {
+        return Vst::StringConvert::convert(NAMix::kStandaloneHostName, name) ? kResultTrue
+                                                                             : kInternalError;
+    }
+};
+
+//------------------------------------------------------------------------
 int main(int argc, char **argv)
 {
     const std::string modulePath = argc > 1 ? std::string(argv[1]) : findBundle();
@@ -297,7 +312,7 @@ int main(int argc, char **argv)
     // without one every controller->processor message (model path, IR path,
     // Slim) is silently dropped and only parameter changes get through. That
     // presents as a plug-in whose knobs work but which never loads a model.
-    Vst::HostApplication hostContext;
+    StandaloneHostApplication hostContext;
     Vst::PluginContextFactory::instance().setPluginContext(&hostContext);
 
     std::string error;

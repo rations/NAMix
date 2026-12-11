@@ -326,8 +326,7 @@ tresult PLUGIN_API UiPeer::notify(Vst::IMessage *message)
 }
 
 //------------------------------------------------------------------------
-bool NamixLv2::instantiate(double rate, const char *bundlePath,
-                           const LV2_Feature *const *features)
+bool NamixLv2::instantiate(double rate, const char *bundlePath, const LV2_Feature *const *features)
 {
     (void)bundlePath; // the DSP loads no art; the UI does, from its own copy of this path
 
@@ -637,7 +636,7 @@ void NamixLv2::run(std::uint32_t nframes)
     mData.numSamples = static_cast<int32>(nframes);
     mProcessor->process(mData);
 
-    // The feedback block: the two meters. The processor publishes them through the output
+    // The feedback block: the three meter bars. The processor publishes them through the output
     // parameter queue every block, and the ui:portNotification declarations in the TTL are what
     // carry them on to the editor.
     const int32 changed = mOutputChanges.getParameterCount();

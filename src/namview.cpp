@@ -1,15 +1,20 @@
 // NAMix native editor implementation.
 //
-// The amp-head panel of the original Neural Amp Modeler, composited from the
-// plug-in's own MIT-licensed art (loaded from the bundle's
-// Contents/Resources/img): a textured backdrop and line overlay, six knobs
-// (face bitmap + code-drawn pointer and value arc), two toggle switches, a
-// model row and an IR row (loaded through the controller's INamFileLoader),
-// and input/output level meters fed by the hidden meter parameters. The ten
-// icons are the original SVGs, rasterised at the size they are drawn at.
+// Each section below is one of the original plug-in's controls, carried over
+// from its source: the layout from NeuralAmpModeler.cpp (mLayoutFunc), the
+// controls from NeuralAmpModelerControls.h, and the iPlug2 base classes they
+// build on (IVKnobControl, IVSlideSwitchControl, IVButtonControl,
+// IVRadioButtonControl, IURLControl, ITextEntryControl, ICornerResizerControl,
+// IVPeakAvgMeterControl). Names in comments are those classes and methods, so
+// any line here can be checked against the line it came from.
 //
-// Every art load is checked with a flat-colour fallback, so a missing
-// Resources directory degrades rather than crashes.
+// The original draws through iPlug2's NanoVG backend; Canvas reproduces the
+// primitives it uses. What this file cannot reproduce, because iPlug2 does it
+// through the operating system, is drawn in the panel instead: the file
+// dialog and file menu (FileBrowser), the message box and the tooltips.
+//
+// Every art load is checked with a fallback, so a missing Resources directory
+// degrades rather than crashes.
 //
 // Threading: everything here runs on the host's run-loop thread (the
 // kPlatformTypeX11EmbedWindowID contract); the controller is called on the
@@ -19,18 +24,18 @@
 #include "namcontroller.h"
 #include "namids.h"
 #include "platform/respath.h"
+#include "version.h"
 
 #include "pluginterfaces/base/keycodes.h"
-#include "pluginterfaces/base/ustring.h"
+#include "pluginterfaces/vst/ivstcontextmenu.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
+#include <locale>
+#include <sstream>
 #include <string>
-#include <strings.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
@@ -45,43 +50,153 @@ namespace fs = std::filesystem;
 
 namespace
 {
-// Drag and wheel gearing, from the original plug-in's knobs (iPlug2's
-// IKnobControlBase). A drag covers the full range in DEFAULT_GEARING (4.0)
-// heights of the knob's drag bounds; the face diameter stands in for those
-// bounds here, which upstream derives from its own label/knob/value layout.
-// Holding Shift or Ctrl makes a drag ten times finer and a wheel notch a
-// tenth of its usual 1% (IsFineControl: "mod.C || mod.S").
-constexpr float kDragGearing = 4.0f;
-constexpr float kFineDragFactor = 10.0f;
+//--- the original's palette (Colors.h) and colour spec (NeuralAmpModeler.cpp) ---
+const Color kBlack(255, 0, 0, 0);
+const Color kWhite(255, 255, 255, 255);
+const Color kTheme(255, 80, 133, 232);      // PluginColors::NAM_THEMECOLOR (NAM_2)
+const Color kThemeFont(255, 242, 242, 242); // PluginColors::NAM_THEMEFONTCOLOR
+const Color kBackground(255, 29, 26, 31);   // NAM_1, only if the backdrop art is missing
+const Color kMouseOverColor = kThemeFont.withOpacity(0.1f); // PluginColors::MOUSEOVER
+// The IVColorSpec every vector control is drawn with.
+const Color kPR = kTheme.withOpacity(0.3f); // pressed
+const Color kFR = kTheme.withOpacity(0.4f); // frame
+const Color kHL = kMouseOverColor;          // highlight
+const Color kSH(60, 0, 0, 0);               // DEFAULT_SHCOLOR
+const Color kX1 = kTheme;
+const Color kX3 = kTheme.withContrast(0.1f);
+const Color kTranslucent(10, 0, 0, 0); // COLOR_TRANSLUCENT
+// radioButtonStyle: kON (= kPR), kOFF (= kFG), and kX1 for unselected labels.
+const Color kRadioOn = kTheme;
+const Color kRadioOff = kTheme.withOpacity(0.1f);
+const Color kRadioLabel = kTheme.withOpacity(0.6f);
+// PluginColors::HELP_TEXT, HELP_TEXT_MO and HELP_TEXT_CLICKED.
+const Color kHelpText = kWhite;
+const Color kHelpTextMO = kWhite.withOpacity(0.9f);
+const Color kHelpTextClicked = kWhite.withOpacity(0.8f);
+
+//--- the original's text styles ---
+// style.labelText and style.valueText: DEFAULT_TEXT_SIZE + 3.
+TextStyle makeText(float size, const Color &c, Align a, VAlign v, Font f = Font::Body)
+{
+    TextStyle t;
+    t.size = size;
+    t.color = c;
+    t.align = a;
+    t.valign = v;
+    t.font = f;
+    return t;
+}
+const TextStyle kLabelText = makeText(17.0f, kThemeFont, Align::Center, VAlign::Middle);
+const TextStyle kValueText = makeText(17.0f, kThemeFont, Align::Center, VAlign::Bottom);
+// titleStyle: IText(30, COLOR_WHITE, "Michroma-Regular"), drawn with a shadow.
+const TextStyle kTitleText = makeText(30.0f, kWhite, Align::Center, VAlign::Middle, Font::Title);
+constexpr float kTitleShadowOffset = 2.0f;
+// The settings page's IText(DEFAULT_TEXT_SIZE, EAlign::Center, HELP_TEXT) and
+// its left-aligned copy.
+const TextStyle kHelpCentre = makeText(14.0f, kHelpText, Align::Center, VAlign::Middle);
+const TextStyle kHelpLeft = makeText(14.0f, kHelpText, Align::Near, VAlign::Middle);
+
+//--- geometry constants from the original ---
+constexpr float kKnobHeight = 120.0f;  // NAM_KNOB_HEIGHT
+constexpr float kSwitchHeight = 50.0f; // NAM_SWTICH_HEIGHT
+// IVKnobControl: the indicator track's thickness, the 270-degree sweep, and
+// NAMKnobControl's radii.
+constexpr float kTrackSize = 2.0f;
+constexpr float kAngle1 = -135.0f, kAngle2 = 135.0f;
+constexpr float kWidgetRadiusFrac = 0.73f;
+constexpr float kInnerPointerFrac = 0.55f;
+// IVectorBase::mValueDisplayFrac.
+constexpr float kValueDisplayFrac = 0.66f;
+// NAMSwitchControl's style: shadowOffset 1.5, frame 0.5, corner radius 7.
+constexpr float kSwitchShadowOffset = 1.5f;
+constexpr float kSwitchFrame = 0.5f;
+constexpr float kSwitchRadius = 7.0f;
+// ICornerResizerControl's size, and IGraphics's draw-scale limits.
+constexpr float kResizerSize = 20.0f;
+constexpr float kMinDrawScale = 0.5f, kMaxDrawScale = 4.0f;
+
+//--- behaviour constants from the original ---
+// DEFAULT_ANIMATION_DURATION: a button's press, a switch's slide, a splash.
+constexpr auto kAnimation = std::chrono::milliseconds(100);
+// IKnobControlBase: DEFAULT_GEARING, ten times finer with Shift or Ctrl, and
+// the wheel's 1% (0.1% fine) per notch.
+constexpr double kGearing = 4.0, kFineGearingFactor = 10.0;
 constexpr double kWheelStep = 0.01, kFineWheelStep = 0.001;
-// The dBu box has no wheel in the original (it is a text field there), so its
-// step is NAMix's own: whole decibels, or tenths with Shift or Ctrl.
-constexpr double kCalWheelDb = 1.0, kCalFineWheelDb = 0.1;
-// Long enough for "-100.0", short enough that no typed number can overflow.
-constexpr size_t kEditMaxChars = 8;
-constexpr double kPi = 3.14159265358979323846;
+// ITextEntryControl's cursor: a 1000 ms cycle, shown for the first half.
+constexpr auto kBlinkPeriod = std::chrono::milliseconds(1000);
+constexpr auto kBlinkOn = std::chrono::milliseconds(500);
+// IVSlideSwitchControl's mMaxSplashRadius.
+constexpr float kMaxSplashRadius = 50.0f;
+
+// Tooltips are NAMix's own: the original leaves them to the operating system.
+constexpr auto kTooltipDelay = std::chrono::milliseconds(500);
+
+// The six main knobs, in the original's enum order, which is their order on
+// the panel. Their labels are the original's parameter names (IVKnobControl
+// takes GetParam()->GetName() when given no label); NAMix's own parameter
+// titles are longer, and are what a host's generic UI shows.
+constexpr Vst::ParamID kKnobIds[6] = {kInputGainId, kNoiseGateThresholdId, kBassId, kMiddleId,
+                                      kTrebleId,    kOutputGainId};
+constexpr const char *kKnobLabels[6] = {"Input", "Threshold", "Bass", "Middle", "Treble", "Output"};
+constexpr const char *kOutputModeLabels[3] = {"Raw", "Normalized", "Calibrated"};
+constexpr const char *kNotSupported = " [Not supported by model]";
+
+constexpr const char *kGetUrl = "https://www.neuralampmodeler.com/users#comp-marb84o5";
+constexpr const char *kNamUrl = "https://www.neuralampmodeler.com";
+constexpr const char *kDevUrl =
+    "https://github.com/sdatkinson/NeuralAmpModelerPlugin/graphs/contributors";
+constexpr const char *kInputLevelTooltip =
+    "The analog level, in dBu RMS, that corresponds to digital level of 0 dBFS peak in the "
+    "host as its signal enters this plugin.";
+constexpr const char *kOutputModeTooltip =
+    "How to adjust the level of the output.\nRaw=No adjustment.\nNormalized=Adjust the level "
+    "so that all models are about the same loudness.\nCalibrated=Match the input's "
+    "digital-analog calibration.";
+constexpr const char *kModelDefaultLabel = "Select model...";
+constexpr const char *kCabDefaultLabel = "Select cab...";
+constexpr const char *kModelExtensions = "nam";
+constexpr const char *kCabExtensions = "wav nam";
+
+// The original's GetArchStr().
+#if defined(__aarch64__)
+constexpr const char *kArch = "arm64";
+#elif defined(__x86_64__)
+constexpr const char *kArch = "x86-64";
+#else
+constexpr const char *kArch = "x86-32";
+#endif
 
 bool isFine(unsigned mods)
 {
     return (mods & (X11PlugView::kPointerShift | X11PlugView::kPointerControl)) != 0;
 }
 
-// On-screen heights the SVG icons are rasterised at.
-constexpr int kGearH = 26;
-constexpr int kLoadH = 18;
-constexpr int kClearH = 16;
-constexpr int kGlobeH = 18;
-constexpr int kArrowH = 14;
-constexpr int kRowIconH = 22;
-// ModelIcon is a wide wordmark (121x36) rather than a near-square glyph like
-// the IR icons (63x62), so it is sized by width. Driving it by kRowIconH
-// instead would make it ~74px wide and it would run into the folder icon.
-constexpr int kModelIconW = 42;
-
 const char *baseName(const std::string &path)
 {
     const size_t slash = path.find_last_of('/');
     return slash == std::string::npos ? path.c_str() : path.c_str() + slash + 1;
+}
+
+// NAMFileNameControl::SetLabelAndTooltipEllipsizing: names longer than 45
+// characters keep their first and last 22.
+std::string ellipsize(const std::string &name)
+{
+    if (name.size() <= 45)
+        return name;
+    return name.substr(0, 22) + "..." + name.substr(name.size() - 22);
+}
+
+// CornerButtonArea in NeuralAmpModelerControls.h.
+IRect cornerButtonArea(const IRect &r)
+{
+    return r.padded(-20.0f).fromTRHC(50.0f, 50.0f).centredInside(20.0f, 20.0f);
+}
+
+float elapsedFraction(std::chrono::steady_clock::time_point start)
+{
+    const auto dt = std::chrono::steady_clock::now() - start;
+    return std::chrono::duration<float>(dt).count() /
+           std::chrono::duration<float>(kAnimation).count();
 }
 } // namespace
 
@@ -92,8 +207,21 @@ const char *baseName(const std::string &path)
 NamEditorView::NamEditorView(NamController *controller)
     : X11PlugView(static_cast<Vst::EditController *>(controller)), mController(controller)
 {
-    ViewRect size(0, 0, geo::kWinW, geo::kWinH);
+    // The draw scale the corner resizer left the last editor at, as the
+    // original's IGEditorDelegate restores mLastScale when it reopens. Its
+    // Resize() only rescales the resizer when that scale differs from 1.
+    if (mController)
+        mDrawScale = std::clamp(mController->editorScale(), kMinDrawScale, kMaxDrawScale);
+    mResizerRescaled = mDrawScale != 1.0f;
+    ViewRect size(0, 0, static_cast<int32>(kWidth * mDrawScale),
+                  static_cast<int32>(kHeight * mDrawScale));
     setRect(size);
+}
+
+NamEditorView::~NamEditorView()
+{
+    if (mMeasureSurface)
+        cairo_surface_destroy(mMeasureSurface);
 }
 
 //------------------------------------------------------------------------
@@ -102,13 +230,26 @@ NamEditorView::NamEditorView(NamController *controller)
 // ever attaching them.
 void NamEditorView::onAttached()
 {
-    if (mResourcesLoaded)
-        return;
-    const std::string &res = resourceDir();
-    mFonts.load(res);
-    mImages.setResourceDir(res);
-    mSvgs.setResourceDir(res);
-    mResourcesLoaded = true;
+    if (!mResourcesLoaded) {
+        const std::string &res = resourceDir();
+        mFonts.load(res);
+        mImages.setResourceDir(res);
+        mSvgs.setResourceDir(res);
+        mResourcesLoaded = true;
+    }
+    if (!mMeasureSurface) {
+        mMeasureSurface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+        if (cairo_surface_status(mMeasureSurface) != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(mMeasureSurface);
+            mMeasureSurface = nullptr;
+            fprintf(stderr, "NAMix: cannot create the text measuring surface\n");
+        }
+    }
+    mLayoutValid = false;
+    // OnUIOpen: the original applies the loaded model's capabilities to a
+    // freshly opened editor, and only when a model is loaded.
+    if (mController && mController->modelCaps().loaded)
+        applyModelCaps();
 }
 
 // The window is going: drop an open field without applying it, and hand the
@@ -117,28 +258,64 @@ void NamEditorView::onAttached()
 void NamEditorView::onRemoved()
 {
     cancelTextEdit();
-    if (mDragParam && mController)
-        mController->endEdit(mDragParam);
-    mDragParam = 0;
+    if (mDragParam) {
+        lockPointer(false);
+        if (mController)
+            mController->endEdit(mDragParam);
+        mDragParam = 0;
+    }
+    mResizing = false;
+    mCaptured = kCtlNone;
 }
 
+//------------------------------------------------------------------------
+// Values
 //------------------------------------------------------------------------
 double NamEditorView::paramValue(Vst::ParamID id) const
 {
     return mController ? mController->getParamNormalized(id) : 0.0;
 }
 
-std::string NamEditorView::paramText(Vst::ParamID id) const
+double NamEditorView::plainValue(Vst::ParamID id) const
 {
     if (!mController)
-        return std::string();
-    Vst::String128 str = {0};
-    if (mController->getParamStringByValue(id, mController->getParamNormalized(id), str) !=
-        kResultOk)
-        return std::string();
-    char buf[128] = "";
-    UString(str, 128).toAscii(buf, sizeof(buf));
-    return std::string(buf);
+        return 0.0;
+    return mController->normalizedParamToPlain(id, mController->getParamNormalized(id));
+}
+
+// IParam::GetDisplay / GetDisplayWithLabel for the original's knobs: one
+// decimal ("%.1f"), two for Slim, its gains labelled " dB", and an exact zero
+// printed without a sign. Formatted in the classic locale, so a host running
+// under a locale with a decimal comma still reads "0.0", as the original does.
+std::string NamEditorView::displayText(Vst::ParamID id, bool withLabel) const
+{
+    const double v = plainValue(id);
+    const int precision = id == kSlimId ? 2 : 1;
+    const bool gain = id == kInputGainId || id == kOutputGainId || id == kNoiseGateThresholdId;
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    ss.setf(std::ios::fixed);
+    ss.precision(precision);
+    // "Squash all zeros to positive". A separate branch rather than a
+    // conditional expression: under -ffast-math the compiler may treat -0.0
+    // and 0.0 as one value and fold the conditional away.
+    if (v == 0.0)
+        ss << 0.0;
+    else
+        ss << v;
+    if (withLabel && gain)
+        ss << " dB";
+    return ss.str();
+}
+
+// InputLevelControl::ConvertToString: the plain value through a default
+// stream (six significant digits), then " dBu".
+std::string NamEditorView::inputLevelText() const
+{
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    ss << plainValue(kInputCalibrationLevelId) << " dBu";
+    return ss.str();
 }
 
 bool NamEditorView::filePath(bool model, std::string &out) const
@@ -154,10 +331,198 @@ bool NamEditorView::filePath(bool model, std::string &out) const
     return true;
 }
 
-bool NamEditorView::hitCircle(float x, float y, float cx, float cy, float r)
+bool NamEditorView::browsePath(bool model, std::string &out) const
 {
-    const float dx = x - cx, dy = y - cy;
-    return dx * dx + dy * dy <= r * r;
+    if (mController && mController->loadFailed(model, out) && !out.empty())
+        return true;
+    return filePath(model, out);
+}
+
+// NAMFileBrowserControl's states. Loaded: the file's name, ellipsized, with
+// the clear button. Empty: the default label, or "(FAILED) " and the name of a
+// file that would not load, with the "get" button. The tooltip is the full
+// file name, or the label itself.
+std::string NamEditorView::browserLabel(bool model, bool &loaded, std::string &tooltip) const
+{
+    std::string path;
+    loaded = false;
+    if (mController && mController->loadFailed(model, path)) {
+        tooltip = "(FAILED) " + ellipsize(baseName(path));
+        return tooltip;
+    }
+    if (filePath(model, path)) {
+        loaded = true;
+        tooltip = baseName(path);
+        return ellipsize(tooltip);
+    }
+    tooltip = model ? kModelDefaultLabel : kCabDefaultLabel;
+    return tooltip;
+}
+
+// _UpdateControlsFromModel: what the loaded capture supports, applied as it
+// loads. A clear leaves these as they were, as the original's does.
+void NamEditorView::applyModelCaps()
+{
+    if (!mController)
+        return;
+    const ModelCaps &caps = mController->modelCaps();
+    if (!caps.loaded)
+        return;
+    mCalibrationDisabled = !caps.hasInputLevel;
+    mNormalizedUnsupported = !caps.hasLoudness;
+    mCalibratedUnsupported = !caps.hasOutputLevel;
+}
+
+float NamEditorView::deviceScale() const
+{
+    const float sx = static_cast<float>(rect.getWidth()) / kWidth;
+    const float sy = static_cast<float>(rect.getHeight()) / kHeight;
+    const float s = std::min(sx, sy);
+    return s > 0.0f ? s : 1.0f;
+}
+
+//------------------------------------------------------------------------
+// Layout (mLayoutFunc and each control's MakeRects)
+//------------------------------------------------------------------------
+IRect NamEditorView::measure(const TextStyle &t, const char *str) const
+{
+    if (!mMeasureSurface || !str || !*str)
+        return IRect();
+    cairo_t *cr = cairo_create(mMeasureSurface);
+    IRect r;
+    {
+        Canvas c(cr, &mFonts, kWidth, kHeight, deviceScale());
+        r = c.measureText(t, str);
+    }
+    cairo_destroy(cr);
+    return r;
+}
+
+// IVectorBase::MakeRects for a knob: the label measured and centred at the
+// top, the value measured at the bottom (its readout is wider than its text
+// by mValueDisplayFrac on each side), and the knob in what is left. The value
+// is measured as it reads when the layout is made, as the original's is.
+NamEditorView::KnobRects NamEditorView::knobRects(const IRect &r, const char *label,
+                                                  const std::string &value) const
+{
+    KnobRects k;
+    k.rect = r;
+    IRect clickable = r;
+    const IRect tr = measure(kLabelText, label);
+    if (label && *label) {
+        k.label = r.fromTop(tr.H()).centredInside(tr.W(), tr.H());
+        if (!k.label.empty())
+            clickable = r.reducedFromTop(k.label.H());
+    }
+    const IRect vr = measure(kValueText, value.c_str());
+    k.value = clickable.fromBottom(vr.H()).midHPadded(vr.W() * kValueDisplayFrac);
+    k.widget = clickable.reducedFromBottom(vr.H()).scaledAboutCentre(1.0f);
+    return k;
+}
+
+// IVSwitchControl::OnResize -> MakeRects(mRECT, true) for NAMSwitchControl:
+// the label at the bottom, and the track at half the size of what is left,
+// inside half its 0.5 px frame.
+NamEditorView::SwitchRects NamEditorView::switchRects(const IRect &r, const char *label) const
+{
+    SwitchRects s;
+    s.rect = r;
+    const IRect tr = measure(kLabelText, label);
+    s.label = r.fromBottom(tr.H()).centredInside(tr.W(), tr.H());
+    const IRect clickable = r.reducedFromBottom(s.label.H());
+    s.widget = clickable.padded(-0.5f * kSwitchFrame).scaledAboutCentre(0.5f);
+    return s;
+}
+
+// NAMFileBrowserControl::OnAttached: square buttons as tall as the padded row.
+NamEditorView::BrowserRects NamEditorView::browserRects(const IRect &area)
+{
+    BrowserRects b;
+    b.area = area;
+    IRect padded = area.padded(-6.0f).hPadded(-2.0f);
+    const float w = padded.H();
+    b.load = padded.reduceFromLeft(w);
+    b.clearOrGet = padded.reduceFromRight(w);
+    b.prev = padded.reduceFromLeft(w);
+    b.next = padded.reduceFromLeft(w);
+    b.name = padded;
+    return b;
+}
+
+void NamEditorView::computeLayout()
+{
+    Layout &L = mLayout;
+    const IRect b(0, 0, kWidth, kHeight);
+    const IRect mainArea = b.padded(-20.0f);
+    const IRect contentArea = mainArea.padded(-10.0f);
+    const float titleHeight = 50.0f;
+    L.title = contentArea.fromTop(titleHeight);
+
+    // Knobs: a six-cell grid 25 px below the title, each cell grown by 2.
+    const IRect knobsArea = contentArea.fromTop(kKnobHeight)
+                                .reducedFromLeft(20.0f)
+                                .reducedFromRight(20.0f)
+                                .vShifted(titleHeight + 25.0f);
+    for (int i = 0; i < 6; ++i)
+        L.knobs[i] = knobRects(knobsArea.gridCell(0, i, 1, 6).padded(2.0f), kKnobLabels[i],
+                               displayText(kKnobIds[i], true));
+    const IRect &ngKnob = L.knobs[1].rect, &midKnob = L.knobs[3].rect;
+    L.ng = switchRects(ngKnob.vShifted(ngKnob.H()).subRectVertical(2, 0).reducedFromTop(10.0f),
+                       "Noise Gate");
+    L.eq = switchRects(midKnob.vShifted(midKnob.H()).subRectVertical(2, 0).reducedFromTop(10.0f),
+                       "EQ");
+
+    // Model and cab rows.
+    const IRect modelArea =
+        contentArea.fromBottom(60.0f).fromTop(30.0f).midHPadded(200.0f).vShifted(-1.0f);
+    L.slimIcon = IRect(modelArea.R + 6.0f, modelArea.MH() - 14.0f, modelArea.R + 62.0f,
+                       modelArea.MH() + 14.0f);
+    L.modelIcon = modelArea.fromLeft(30.0f).translated(-40.0f, 10.0f);
+    const IRect cabArea = modelArea.vShifted(38.0f);
+    L.cabSwitch = cabArea.fromLeft(30.0f).hShifted(-40.0f).scaledAboutCentre(0.6f);
+    L.model = browserRects(modelArea);
+    L.cab = browserRects(cabArea);
+
+    // Meters and the gear.
+    L.inMeter = contentArea.fromLeft(30.0f).hShifted(-20.0f).midVPadded(100.0f).vShifted(-25.0f);
+    L.outMeter = contentArea.fromRight(30.0f).hShifted(20.0f).midVPadded(100.0f).vShifted(-25.0f);
+    L.gear = cornerButtonArea(b);
+
+    // NAMSettingsPageControl::OnAttached.
+    const float pad = 20.0f;
+    L.settingsTitle = b.padded(-(pad + 10.0f)).fromTop(50.0f);
+    const float height = kKnobHeight + kSwitchHeight + 10.0f;
+    const float width = L.settingsTitle.W();
+    const IRect inputOutputArea = L.settingsTitle.fromBottom(height).translated(0.0f, height);
+    const IRect inputArea = inputOutputArea.fromLeft(0.5f * width);
+    const IRect outputArea = inputOutputArea.fromRight(0.5f * width);
+    const float knobWidth = 87.0f; // the original's "HACK based on looking at the main page knobs"
+    L.inputLevel = inputArea.fromTop(kKnobHeight).fromBottom(25.0f).midHPadded(0.5f * knobWidth);
+    const IRect inputSwitchArea = inputArea.fromBottom(kSwitchHeight).midHPadded(0.5f * knobWidth);
+    L.cal = switchRects(inputSwitchArea, "Calibrate Input");
+    L.outputMode = outputArea.fromBottom(1.1f * (L.inputLevel.H() + inputSwitchArea.H()));
+    // IVTabSwitchControl::OnResize: the label on top, three rows below it.
+    const IRect tr = measure(kLabelText, "Output Mode");
+    L.outputModeLabel = L.outputMode.fromTop(tr.H()).centredInside(tr.W(), tr.H());
+    const IRect radioWidget = L.outputMode.reducedFromTop(L.outputModeLabel.H());
+    for (int i = 0; i < 3; ++i)
+        L.outputButtons[i] = radioWidget.subRectVertical(3, i);
+
+    const float halfWidth = kWidth / 2.0f - pad;
+    const IRect bottomArea = b.padded(-pad).fromBottom(78.0f);
+    const float lineHeight = 15.0f;
+    L.modelInfo = bottomArea.fromLeft(halfWidth).fromTop(4.0f * lineHeight);
+    for (int i = 0; i < 2; ++i)
+        L.modelInfoRows[i] = L.modelInfo.subRectVertical(4, i);
+    L.about = bottomArea.fromRight(halfWidth).fromTop(5.0f * lineHeight);
+    for (int i = 0; i < 5; ++i)
+        L.aboutRows[i] = L.about.subRectVertical(5, i);
+    L.settingsClose = cornerButtonArea(b);
+
+    // The Slim overlay's knob, centred in the panel.
+    L.slim =
+        knobRects(b.centredInside(100.0f, kKnobHeight + 24.0f), "Slim", displayText(kSlimId, true));
+    mLayoutValid = true;
 }
 
 //------------------------------------------------------------------------
@@ -165,424 +530,1175 @@ bool NamEditorView::hitCircle(float x, float y, float cx, float cy, float r)
 //------------------------------------------------------------------------
 void NamEditorView::onDraw(cairo_t *cr)
 {
-    Canvas c(cr, &mFonts, geo::kWinW, geo::kWinH);
-    compose(c);
+    drawPanel(cr, deviceScale());
 }
 
-void NamEditorView::compose(Canvas &c)
+void NamEditorView::drawPanel(cairo_t *cr, float scale)
 {
-    c.setFont(Font::Body);
-    if (cairo_surface_t *bg = mImages.get("Background")) {
-        c.drawImage(bg, c.bounds());
-    } else {
-        c.setColor(geo::kBgColor);
-        c.fillRect(c.bounds());
-    }
-    if (cairo_surface_t *lines = mImages.get("Lines"))
-        c.drawImage(lines, c.bounds());
+    Canvas c(cr, &mFonts, kWidth, kHeight, scale);
+    if (!mLayoutValid)
+        computeLayout();
+    const Layout &L = mLayout;
+    const IRect b(0, 0, kWidth, kHeight);
+    // Art is chosen by the screen's scale alone, never by the resizer's draw
+    // scale, as the original's IGraphics::LoadBitmap does.
+    const float art = contentScale();
 
-    drawTitle(c);
-    for (int i = 0; i < geo::kKnobCount; ++i)
-        drawKnob(c, geo::kKnobs[i]);
-    for (int i = 0; i < geo::kToggleCount; ++i)
-        drawToggle(c, geo::kToggles[i]);
-    drawFileRow(c, geo::kModelRow, true);
-    drawFileRow(c, geo::kIrRow, false);
-    drawMeter(c, geo::kInputMeter, mInDisp, "IN");
-    drawMeter(c, geo::kOutputMeter, mOutDisp, "OUT");
-    drawGear(c);
-    if (slimAvailable())
-        drawSlimIcon(c);
+    // AttachBackground: the backdrop at its own size, from the top left.
+    const Bitmap bg = mImages.bitmap("Background", art);
+    if (bg)
+        c.drawBitmap(bg, IRect(0, 0, static_cast<float>(bg.w), static_cast<float>(bg.h)));
+    else
+        c.fillRect(kBackground, b);
+    // IBitmapControl(b, linesBitmap): the lines at their own size, centred.
+    const Bitmap lines = mImages.bitmap("Lines", art);
+    if (lines)
+        c.drawBitmap(lines,
+                     b.centredInside(static_cast<float>(lines.w), static_cast<float>(lines.h)));
+
+    // IVLabelControl(titleArea, "NEURAL AMP MODELER", titleStyle).
+    const char *title = "NEURAL AMP MODELER";
+    c.drawText(kTitleText.withColor(kSH), title,
+               L.title.translated(kTitleShadowOffset, kTitleShadowOffset));
+    c.drawText(kTitleText, title, L.title);
+
+    mSvgs.draw(c, "ModelIcon", L.modelIcon);
+    drawBrowser(c, true);
+    if (visible(kCtlSlimIcon))
+        drawSquareButton(c, kCtlSlimIcon, L.slimIcon, "SlimmableIcon", 1.0f);
+    // ISVGSwitchControl(cabSwitchArea, {cabIconOffSVG, cabIconOnSVG}, kCabToggle).
+    mSvgs.draw(c, switchOn(kCabToggleId) ? "IRIconOn" : "IRIconOff", L.cabSwitch);
+    drawBrowser(c, false);
+    drawSwitch(c, kCtlNgSwitch, L.ng, kNoiseGateOnId, "Noise Gate", 1.0f);
+    drawSwitch(c, kCtlEqSwitch, L.eq, kToneStackOnId, "EQ", 1.0f);
+
+    // OnParamChangeUI: the gate's threshold greys with the gate, and the three
+    // EQ knobs with the EQ.
+    const bool ngOff = !switchOn(kNoiseGateOnId), eqOff = !switchOn(kToneStackOnId);
+    for (int i = 0; i < 6; ++i) {
+        const bool disabled = (i == 1 && ngOff) || (i >= 2 && i <= 4 && eqOff);
+        drawKnob(c, kCtlKnob0 + i, L.knobs[i], kKnobIds[i], kKnobLabels[i], blendFor(disabled));
+    }
+
+    drawMeter(c, L.inMeter, mInMeter, mInMeter, false);
+    drawMeter(c, L.outMeter, mOutMeterL, mOutMeterR, true);
+
+    // NAMCircleButtonControl: a disc under the pointer, then the gear.
+    if (mHover == kCtlGear)
+        c.fillEllipse(kMouseOverColor, L.gear);
+    mSvgs.draw(c, "Gear", L.gear);
 
     if (mSettingsOpen)
         drawSettings(c);
-    if (mSlimOpen)
-        drawSlimOverlay(c);
+
+    if (mSlimOpen) {
+        // NAMSlimOverlayBackdropControl, then the Slim knob.
+        c.fillRect(kBlack.withOpacity(0.45f), b);
+        drawKnob(c, kCtlSlimKnob, L.slim, kSlimId, "Slim", 1.0f);
+    }
+
+    // ICornerResizerControl, drawn over every control.
+    {
+        const IRect r = mResizerRescaled
+                            ? b.fromBRHC(kResizerSize / mDrawScale, kResizerSize / mDrawScale)
+                            : b.fromBRHC(kResizerSize, kResizerSize).padded(-1.0f);
+        const Color &col = (mResizing || mHover == kCtlResizer) ? kBlack : kTranslucent;
+        c.fillTriangle(col, r.L, r.B, r.R, r.T, r.R, r.B);
+    }
+
+    if (textEntryOpen())
+        drawTextEntry(c);
+
+    // What the original leaves to the operating system, drawn last.
     if (mBrowser.isOpen())
         mBrowser.draw(c);
+    if (mMessageOpen)
+        drawMessageBox(c);
+    drawTooltip(c);
 }
 
 //------------------------------------------------------------------------
-void NamEditorView::drawTitle(Canvas &c)
+// NAMKnobControl (IVKnobControl): label, indicator arc, knob art, pointer dot,
+// value.
+void NamEditorView::drawKnob(Canvas &c, int ctl, const KnobRects &k, Vst::ParamID id,
+                             const char *label, float blend)
 {
-    c.setFont(Font::Title);
-    c.setFontSize(22);
-    c.setColor(geo::kTextColor);
-    const char *title = "NAMix";
-    c.drawString(title, geo::kTitleX + (geo::kTitleW - c.stringWidth(title)) / 2.0f,
-                 geo::kTitleY + 34);
-    c.setFont(Font::Body);
-}
+    if (k.label.H() > 0.0f)
+        c.drawText(kLabelText, label, k.label, blend);
 
-//------------------------------------------------------------------------
-// Face art + dim track arc + azure value arc + pointer notch.
-void NamEditorView::drawKnobBody(Canvas &c, double norm, int cx, int cy, int r)
-{
-    const Rect face(cx - r, cy - r, 2.0f * r, 2.0f * r);
-    if (cairo_surface_t *knob = mImages.get("KnobBackground")) {
-        c.drawImage(knob, face);
-    } else {
-        c.setColor(0x28282E);
-        c.fillEllipse(face);
-    }
-
-    const double a0 = -geo::kKnobSweepDeg / 2.0; // min (down-left)
-    const double aVal = a0 + norm * geo::kKnobSweepDeg;
-    const float arcR = r * static_cast<float>(geo::kKnobArcFrac);
-    c.strokeArc(cx, cy, arcR, a0, -a0, 3.0f, 0x2E2B34); // full track
-    if (norm > 0.001)
-        c.strokeArc(cx, cy, arcR, a0, aVal, 3.0f, geo::kAzure); // value
-
-    // Pointer notch on the face at the value angle.
-    const double ang = aVal * kPi / 180.0;
-    const float s = static_cast<float>(std::sin(ang)), co = static_cast<float>(std::cos(ang));
-    const float lo = r * 0.45f, hi = r * static_cast<float>(geo::kKnobPointerFrac);
-    c.setColor(geo::kAzure);
-    c.setPenSize(3.0f);
-    c.strokeLine(cx + lo * s, cy - lo * co, cx + hi * s, cy - hi * co);
-    c.setPenSize(1.0f);
-}
-
-void NamEditorView::drawKnob(Canvas &c, const geo::KnobSpec &k)
-{
-    const double norm = paramValue(k.id);
-    drawKnobBody(c, norm, k.cx, k.cy, k.r);
-
-    c.setColor(geo::kTextColor);
-    c.setFontSize(12);
-    c.drawString(k.label, k.cx - c.stringWidth(k.label) / 2.0f, k.cy - geo::kKnobLabelDY);
-
-    if (editing(k.id)) {
-        drawEditField(c, knobValueRect(k), 11, k.cy + geo::kKnobValueDY);
-        return;
-    }
-    const std::string val = paramText(k.id);
-    if (!val.empty()) {
-        const std::string disp = k.unit ? (val + " " + k.unit) : val;
-        c.setColor(geo::kDimColor);
-        c.setFontSize(11);
-        c.drawString(disp.c_str(), k.cx - c.stringWidth(disp.c_str()) / 2.0f,
-                     k.cy + geo::kKnobValueDY);
-    }
-}
-
-//------------------------------------------------------------------------
-// The open text field: a dark box with an azure edge, the text centred on the
-// readout's own baseline so nothing moves as the field opens, and either the
-// whole text highlighted (just opened) or a caret.
-void NamEditorView::drawEditField(Canvas &c, const Rect &r, float fontSize, float baseline)
-{
-    c.setColor(0x000000, 200);
-    c.fillRoundRect(r, 3.0f);
-    c.setColor(geo::kAzure);
-    c.setPenSize(1.0f);
-    c.strokeRoundRect(r, 3.0f);
-
-    c.setFontSize(fontSize);
-    const float textW = c.stringWidth(mEditText.c_str());
-    const float x0 = r.left() + (r.w - textW) / 2.0f;
-    if (mEditSelectAll && !mEditText.empty()) {
-        c.setColor(geo::kAzure, 110);
-        c.fillRect(Rect(x0 - 1.0f, r.top() + 3.0f, textW + 2.0f, r.h - 6.0f));
-    }
-    c.setColor(geo::kTextColor);
-    c.drawString(mEditText.c_str(), x0, baseline);
-    if (!mEditSelectAll) {
-        const std::string head = mEditText.substr(0, mEditCaret);
-        const float cx = x0 + c.stringWidth(head.c_str());
-        c.strokeLine(cx, r.top() + 3.0f, cx, r.bottom() - 3.0f);
-    }
-}
-
-//------------------------------------------------------------------------
-void NamEditorView::drawToggle(Canvas &c, const geo::ToggleSpec &t)
-{
-    const bool on = paramValue(t.id) > 0.5;
-    const Rect pill(t.cx - geo::kToggleW / 2.0f, t.cy - geo::kToggleH / 2.0f, geo::kToggleW,
-                    geo::kToggleH);
-    c.setColor(on ? geo::kAzure : 0x2A2730);
-    c.fillRoundRect(pill, geo::kToggleH / 2.0f);
-
-    const float hs = 18.0f;
-    const float hx = on ? pill.right() - hs - 2.0f : pill.left() + 2.0f;
-    const Rect handle(hx, t.cy - hs / 2.0f, hs, hs);
-    if (cairo_surface_t *sw = mImages.get("SlideSwitchHandle")) {
-        c.drawImage(sw, handle);
-    } else {
-        c.setColor(geo::kTextColor);
-        c.fillEllipse(handle);
-    }
-
-    c.setColor(geo::kTextColor);
-    c.setFontSize(11);
-    c.drawString(t.label, t.cx - c.stringWidth(t.label) / 2.0f, t.cy + geo::kToggleH / 2.0f + 15);
-}
-
-//------------------------------------------------------------------------
-void NamEditorView::drawFileRow(Canvas &c, const geo::FileRow &row, bool model)
-{
-    const Rect rect(row.x, row.y, row.w, row.h);
-    if (cairo_surface_t *fb = mImages.get("FileBackground")) {
-        c.drawImage(fb, rect);
-    } else {
-        c.setColor(0x14161B);
-        c.fillRoundRect(rect, 6.0f);
-    }
-
-    std::string path;
-    const bool loaded = filePath(model, path);
-    const float cy = row.y + row.h / 2.0f;
-
-    // Status icon to the left of the pill: amp icon (model) / IR on-off.
-    if (model)
-        c.drawImageCentered(mSvgs.getByWidth("ModelIcon", kModelIconW), geo::kRowIconCX, cy);
+    const IRect &w = k.widget;
+    const float radius = std::min(w.W(), w.H()) / 2.0f - kTrackSize / 2.0f; // GetRadius
+    const float widgetRadius = radius * kWidgetRadiusFrac;
+    const IRect knobRect = w.centredInside(w.W(), w.W());
+    const float cx = knobRect.MW(), cy = knobRect.MH();
+    const float angle = kAngle1 + static_cast<float>(paramValue(id)) * (kAngle2 - kAngle1);
+    c.drawArc(kX1, cx + 0.5f, cy, widgetRadius, kAngle1, angle, kTrackSize, blend);
+    const Bitmap knob = mImages.bitmap("KnobBackground", contentScale());
+    if (knob)
+        c.drawFittedBitmap(knob, knobRect);
     else
-        c.drawImageCentered(mSvgs.getByHeight(loaded ? "IRIconOn" : "IRIconOff", kRowIconH),
-                            geo::kRowIconCX, cy);
+        c.fillEllipse(Color(255, 40, 40, 46), knobRect);
 
-    // Load (folder) + prev/next arrows at the pill's left.
-    c.drawImageCentered(mSvgs.getByHeight("File", kLoadH), row.x + 16, cy);
-    c.drawImageCentered(mSvgs.getByHeight("ArrowLeft", kArrowH), row.x + 40, cy);
-    c.drawImageCentered(mSvgs.getByHeight("ArrowRight", kArrowH), row.x + 60, cy);
+    // RadialPoints: the dot sits at 0.55 of the track's radius.
+    const float r = kInnerPointerFrac * widgetRadius;
+    const double rad = (static_cast<double>(angle) - 90.0) * M_PI / 180.0;
+    const float px = cx + r * static_cast<float>(std::cos(rad));
+    const float py = cy + r * static_cast<float>(std::sin(rad));
+    const bool over = mHover == ctl;
+    c.fillCircleRadial(px, py, 3.0f, over ? kX3 : kX1, 4.0f, blend);
+    c.drawCircle(kBlack.withOpacity(0.5f), px, py, 3.0f, 1.0f, blend);
 
-    // File name / placeholder, centred in the middle region (truncated).
-    c.setFontSize(12);
-    c.setColor(loaded ? geo::kTextColor : geo::kDimColor);
-    const float midL = row.x + 78, midR = row.x + row.w - 30;
-    const std::string text = loaded ? std::string(baseName(path)) : std::string(row.placeholder);
-    const std::string disp = c.clipToWidth(text, midR - midL);
-    c.drawString(disp.c_str(), midL + (midR - midL - c.stringWidth(disp.c_str())) / 2.0f, cy + 4);
-
-    // Clear (loaded) or globe "Get" (empty) at the pill's right.
-    c.drawImageCentered(mSvgs.getByHeight(loaded ? "Cross" : "Globe", loaded ? kClearH : kGlobeH),
-                        row.x + row.w - 16, cy);
+    // DrawValue: a faint box under the pointer, then the value.
+    if (over && mHoverSub == 1)
+        c.fillRect(kTranslucent, k.value);
+    c.drawText(kValueText, displayText(id, true).c_str(), k.value, blend);
 }
 
 //------------------------------------------------------------------------
-// Replicates the original NAMMeterControl rendering: the fill track is a 10 px
-// column centred in the meter, inset by (0.1*H - 10) top and bottom; a black
-// grid every 2 px gives the segmented look, and a bright tick sits at the top
-// of the fill. No separate peak indicator (the original draws none).
-void NamEditorView::drawMeter(Canvas &c, const geo::MeterRect &m, float level, const char *label)
+// NAMSwitchControl (IVSlideSwitchControl): the embossed track, the handle art
+// at whichever end the switch is at (sliding there over 100 ms after a
+// click), and the label below.
+void NamEditorView::drawSwitch(Canvas &c, int ctl, const SwitchRects &s, Vst::ParamID id,
+                               const char *label, float blend)
 {
-    const Rect rect(m.x, m.y, m.w, m.h);
-    if (cairo_surface_t *bg = mImages.get("MeterBackground")) {
-        c.drawImage(bg, rect);
+    const bool on = switchOn(id);
+    const int idx = on ? 1 : 0;
+    IRect handle = s.widget.subRectHorizontal(2, idx);
+    if (const SwitchAnim *a = animFor(ctl)) {
+        if (a->active)
+            handle = IRect::lerp(a->from, a->to, std::min(elapsedFraction(a->start), 1.0f));
+    }
+    const Bitmap art = mImages.bitmap("SlideSwitchHandle", contentScale());
+
+    // DrawTrack: GetAdjustedHandleBounds, cut to the handle art's height.
+    IRect hb = s.widget.padded(-0.5f * kSwitchFrame);
+    hb.B = hb.T + (art ? static_cast<float>(art.h) : 18.0f);
+    const IRect centre = hb.padded(-kSwitchShadowOffset);
+    const IRect shadow = hb.translated(kSwitchShadowOffset, kSwitchShadowOffset);
+    c.fillRoundRect(kPR, hb, kSwitchRadius);
+    c.fillRoundRect(kSH, shadow, kSwitchRadius);
+    c.fillRoundRect(on ? kX1 : kBlack, centre, kSwitchRadius, blend);
+    if (mHover == ctl)
+        c.fillRoundRect(kHL, centre, kSwitchRadius, blend);
+    c.drawRoundRect(kBlack, hb, kSwitchRadius, kSwitchFrame, blend);
+
+    // DrawHandle: the art at its own size, clipped to the handle's half.
+    if (art) {
+        const float aw = static_cast<float>(art.w);
+        c.drawBitmap(art, idx == 0 ? handle.fromLeft(aw) : handle.fromRight(aw));
+    }
+
+    c.drawText(kLabelText, label, s.label, blend);
+}
+
+//------------------------------------------------------------------------
+// NAMSquareButtonControl: a rounded square under the pointer, then the icon.
+void NamEditorView::drawSquareButton(Canvas &c, int ctl, const IRect &r, const char *svg,
+                                     float blend)
+{
+    if (mHover == ctl)
+        c.fillRoundRect(kMouseOverColor, r, 2.0f);
+    mSvgs.draw(c, svg, r, blend);
+}
+
+// NAMFileBrowserControl: its background art, then its children. With the cab
+// switched off the cab browser is disabled, which greys its children but not
+// its background.
+void NamEditorView::drawBrowser(Canvas &c, bool model)
+{
+    const BrowserRects &r = model ? mLayout.model : mLayout.cab;
+    const bool disabled = !model && !switchOn(kCabToggleId);
+    const float blend = blendFor(disabled);
+    const int base = model ? kCtlModelLoad : kCtlCabLoad;
+
+    const Bitmap fb = mImages.bitmap("FileBackground", contentScale());
+    if (fb)
+        c.drawFittedBitmap(fb, r.area);
+    else
+        c.fillRoundRect(Color(255, 20, 22, 27), r.area, 6.0f);
+
+    drawSquareButton(c, base + 0, r.load, "File", blend);
+    drawSquareButton(c, base + 1, r.prev, "ArrowLeft", blend);
+    drawSquareButton(c, base + 2, r.next, "ArrowRight", blend);
+
+    // NAMFileNameControl (IVButtonControl): pressed for the 100 ms its click
+    // animates, else a highlight under the pointer; the label centred.
+    const int nameCtl = base + 3;
+    bool loaded = false;
+    std::string tooltip;
+    const std::string label = browserLabel(model, loaded, tooltip);
+    const float radius = 0.2f * std::min(r.name.W(), r.name.H()) / 2.0f; // roundness 0.2
+    if (pressed(nameCtl))
+        c.fillRoundRect(kPR.withContrast(disabled ? -kGrayedAlpha : 0.0f), r.name, radius);
+    else if (mHover == nameCtl)
+        c.fillRoundRect(kHL, r.name, radius, blend);
+    c.drawText(kLabelText, label.c_str(), r.name, blend);
+
+    if (loaded)
+        drawSquareButton(c, base + 4, r.clearOrGet, "Cross", blend);
+    else
+        drawSquareButton(c, base + 5, r.clearOrGet, "Globe", blend);
+}
+
+//------------------------------------------------------------------------
+// NAMMeterControl (IVPeakAvgMeterControl): the background art, then one track
+// per channel -- or one across both when the two read the same, so that
+// fractional scaling cannot leave a seam -- each a fill, a grid of black
+// lines every 2 px, and a 1 px tick at the top of the fill.
+void NamEditorView::drawMeter(Canvas &c, const IRect &r, float left, float right, bool stereo)
+{
+    const Bitmap mb = mImages.bitmap("MeterBackground", contentScale());
+    if (mb)
+        c.drawFittedBitmap(mb, r);
+    else
+        c.fillRect(Color(255, 16, 18, 22), r);
+
+    const IRect widget = r.scaledAboutCentre(0.8f).midHPadded(5.0f).vPadded(10.0f);
+    auto track = [&](const IRect &t, float v) {
+        v = std::clamp(v, 0.0f, 1.0f);
+        const IRect fill = t.fracRectVertical(v);
+        if (fill.H() > 2.0f)
+            c.fillRect(kX1, fill);
+        c.drawGrid(kBlack, IRect(t.L, widget.T, t.R, widget.B), 10.0f, 2.0f);
+        c.fillRect(kX3, IRect(fill.L, fill.T, fill.R, fill.T + 1.0f));
+    };
+    if (!stereo || left == right) {
+        track(widget, left);
     } else {
-        c.setColor(0x101216);
-        c.fillRect(rect);
+        track(widget.subRectHorizontal(2, 0), left);
+        track(widget.subRectHorizontal(2, 1), right);
     }
-
-    const float trackW = 10.0f;
-    const float trackX = m.x + (m.w - trackW) / 2.0f;
-    const float topMargin = 0.1f * m.h - 10.0f;
-    const float trackY = m.y + topMargin;
-    const float trackH = m.h - 2.0f * topMargin;
-
-    const float lv = level < 0 ? 0 : (level > 1 ? 1 : level);
-    if (lv > 0.0f) {
-        const float h = trackH * lv;
-        const float fillTop = trackY + trackH - h;
-        c.setColor(geo::kAzure);
-        c.fillRect(Rect(trackX, fillTop, trackW, trackY + trackH - fillTop));
-        // Black segmented grid over the track.
-        c.setColor(0x000000);
-        for (float y = trackY + 2.0f; y < trackY + trackH; y += 2.0f)
-            c.fillRect(Rect(trackX, y, trackW, 1.0f));
-        // Bright tick at the top of the fill.
-        c.setColor(0x6A9FF0);
-        c.fillRect(Rect(trackX, fillTop, trackW, 1.0f));
-    }
-
-    c.setColor(geo::kDimColor);
-    c.setFontSize(10);
-    c.drawString(label, m.x + (m.w - c.stringWidth(label)) / 2.0f, m.y + m.h + 14);
 }
 
 //------------------------------------------------------------------------
-void NamEditorView::drawGear(Canvas &c)
+// NAMSettingsPageControl and its children, in the order it attaches them.
+void NamEditorView::drawSettings(Canvas &c)
 {
-    c.drawImageCentered(mSvgs.getByHeight("Gear", kGearH), geo::kGearCX, geo::kGearCY);
+    const Layout &L = mLayout;
+    const IRect b(0, 0, kWidth, kHeight);
+    const float art = contentScale();
+
+    const Bitmap bg = mImages.bitmap("Background", art);
+    if (bg)
+        c.drawBitmap(bg, b.centredInside(static_cast<float>(bg.w), static_cast<float>(bg.h)));
+    else
+        c.fillRect(kBackground, b);
+
+    c.drawText(kTitleText.withColor(kSH), "SETTINGS",
+               L.settingsTitle.translated(kTitleShadowOffset, kTitleShadowOffset));
+    c.drawText(kTitleText, "SETTINGS", L.settingsTitle);
+
+    // InputLevelControl: its art, and its text unless it is being edited.
+    const float calBlend = blendFor(mCalibrationDisabled);
+    const Bitmap ib = mImages.bitmap("InputLevelBackground", art);
+    if (ib)
+        c.drawFittedBitmap(ib, L.inputLevel);
+    if (mEntryCtl != kCtlInputLevel)
+        c.drawText(kHelpCentre, inputLevelText().c_str(), L.inputLevel, calBlend);
+
+    drawSwitch(c, kCtlCalSwitch, L.cal, kCalibrateInputId, "Calibrate Input", calBlend);
+
+    // OutputModeControl (IVRadioButtonControl).
+    c.drawText(kLabelText, "Output Mode", L.outputModeLabel);
+    const int selected = static_cast<int>(std::lround(paramValue(kOutputModeId) * 2.0));
+    for (int i = 0; i < 3; ++i) {
+        const IRect &r = L.outputButtons[i];
+        const IRect dot = r.fromLeft(30.0f).centredInside(10.0f);
+        const bool sel = i == selected;
+        if (sel) {
+            c.fillEllipse(kRadioOn, dot);
+            if (mSplash) {
+                c.pushClip(dot);
+                c.fillCircle(kHL, mSplashX, mSplashY,
+                             std::min(elapsedFraction(mSplashStart), 1.0f) * kMaxSplashRadius);
+                c.popClip();
+            }
+        } else {
+            c.fillEllipse(kRadioOff, dot);
+            if (mHover == kCtlOutputMode && mHoverSub == i)
+                c.fillEllipse(kHL, dot);
+        }
+        c.drawEllipse(kFR, dot, 2.0f);
+        std::string label = kOutputModeLabels[i];
+        if ((i == 1 && mNormalizedUnsupported) || (i == 2 && mCalibratedUnsupported))
+            label += kNotSupported;
+        const TextStyle t = kValueText.withAlign(Align::Near)
+                                .withVAlign(VAlign::Middle)
+                                .withColor(sel ? kRadioOn : kRadioLabel);
+        c.drawText(t, label.c_str(), r.fromRight(r.W() - 30.0f));
+    }
+
+    // ModelInfoControl: shown only while it has a model to describe.
+    if (visible(kCtlModelInfo)) {
+        c.drawText(kHelpLeft, "Model information:", L.modelInfoRows[0]);
+        std::ostringstream ss;
+        ss.imbue(std::locale::classic());
+        ss << "Sample rate: " << mController->modelCaps().sampleRate << " Hz";
+        c.drawText(kHelpLeft, ss.str().c_str(), L.modelInfoRows[1]);
+    }
+
+    // AboutControl.
+    drawUrl(c, kCtlAboutNam, L.aboutRows[0], "NEURAL AMP MODELER");
+    c.drawText(kHelpLeft, "By Steven Atkinson", L.aboutRows[1]);
+    const std::string version = std::string("Version ") + VERSION_STR + " " + kArch + " " +
+                                (mController ? mController->apiName() : "VST3");
+    c.drawText(kHelpLeft, version.c_str(), L.aboutRows[2]);
+    drawUrl(c, kCtlAboutDev, L.aboutRows[3],
+            "Plug-in development: Steve Atkinson, Oli Larkin, ... ");
+    drawUrl(c, kCtlAboutNotices, L.aboutRows[4], "Third party notices");
+
+    drawSquareButton(c, kCtlSettingsClose, L.settingsClose, "Cross", 1.0f);
 }
 
-void NamEditorView::drawSlimIcon(Canvas &c)
+// IURLControl: white, lighter under the pointer, dimmer once followed, and
+// underlined below its text's line.
+void NamEditorView::drawUrl(Canvas &c, int ctl, const IRect &r, const char *str)
 {
-    c.drawImageCentered(mSvgs.getByHeight("SlimmableIcon", geo::kSlimIconH),
-                        geo::kSlimIconX + geo::kSlimIconW / 2.0f,
-                        geo::kSlimIconY + geo::kSlimIconH / 2.0f);
-}
-
-void NamEditorView::dimPanel(Canvas &c)
-{
-    c.setColor(0x000000, 170);
-    c.fillRect(c.bounds());
+    const int i = ctl == kCtlAboutNam ? 0 : (ctl == kCtlAboutDev ? 1 : 2);
+    const Color col = mHover == ctl ? kHelpTextMO : (mUrlClicked[i] ? kHelpTextClicked : kHelpText);
+    const TextStyle t = kHelpLeft.withColor(col);
+    const IRect m = c.measureText(t, str);
+    const float y = r.MH() + m.B;
+    c.drawLine(col, r.L, y, r.L + m.W(), y, 1.0f);
+    c.drawText(t, str, r);
 }
 
 //------------------------------------------------------------------------
-Rect NamEditorView::settingsCloseBox()
+// ITextEntryControl: a white box over the control, its text in black, the
+// selection shaded, and a blinking 1 px cursor.
+void NamEditorView::drawTextEntry(Canvas &c)
 {
-    return Rect::fromLTRB(560, 50, 578, 68);
-}
-Rect NamEditorView::calValueRect()
-{
-    return Rect::fromLTRB(120, 192, 210, 218);
-}
-Rect NamEditorView::calibrateToggleRect()
-{
-    return Rect(143, 232, geo::kToggleW, geo::kToggleH);
-}
-Rect NamEditorView::outputModeRow(int i)
-{
-    const float y = 214 + i * 26;
-    return Rect(312, y, 220, 22);
-}
-// 64 px wide, inside the 83 px knob pitch; 18 px tall around the readout's
-// baseline, which keeps it clear of the face above (cy + r) and of the toggle
-// pills below (cy + 74).
-Rect NamEditorView::knobValueRect(const geo::KnobSpec &k)
-{
-    return Rect(k.cx - 32.0f, k.cy + geo::kKnobValueDY - 13.0f, 64.0f, 18.0f);
+    const IRect &r = mEntryRect;
+    c.fillRect(kWhite, r);
+    const TextStyle t = mEntryStyle.withColor(kBlack);
+    const float size = t.size;
+    float ymin = 0.0f;
+    if (t.valign == VAlign::Middle)
+        ymin = r.H() * 0.5f - size * 0.5f;
+    else if (t.valign == VAlign::Bottom)
+        ymin = r.H() - size;
+    const float ymax = ymin + size;
+
+    const size_t s0 = std::min(mEntrySelStart, mEntrySelEnd);
+    const size_t s1 = std::max(mEntrySelStart, mEntrySelEnd);
+    const bool selection = s0 != s1;
+    if (selection) {
+        const IRect sel =
+            IRect(textEntryX(s0), r.T + ymin, textEntryX(s1), r.T + ymax).vPadded(-size * 0.1f);
+        c.fillRect(kBlack, sel, 0.2f);
+    }
+    c.drawText(t, mEntryText.c_str(), r);
+    const auto phase = (Clock::now() - mEntryBlink) % kBlinkPeriod;
+    if (!selection && phase < kBlinkOn) {
+        const float pos = textEntryX(mEntryCursor);
+        const IRect cur = IRect(std::round(pos - 1.0f), r.T + ymin, std::round(pos), r.T + ymax)
+                              .vPadded(-size * 0.1f);
+        c.fillRect(kBlack, cur);
+    }
 }
 
-bool NamEditorView::editFieldRect(Rect &out) const
+//------------------------------------------------------------------------
+// The original's tooltips are the operating system's; these are NAMix's: a
+// pale box below the pointer after it has rested on a control for half a
+// second, its text wrapped at 300 px.
+void NamEditorView::drawTooltip(Canvas &c)
 {
-    if (mEditParam == 0)
-        return false;
-    if (mEditParam == kInputCalibrationLevelId) {
-        out = calValueRect();
+    if (mCaptured != kCtlNone || mDragParam || textEntryOpen() || mBrowser.isOpen() ||
+        mMessageOpen || !mPointerInside || Clock::now() - mHoverSince < kTooltipDelay)
+        return;
+    std::string storage;
+    const char *tip = tooltipFor(mHover, storage);
+    if (!tip || !*tip)
+        return;
+
+    const TextStyle t = makeText(13.0f, kBlack, Align::Near, VAlign::Top);
+    const float maxW = 300.0f, lineH = 16.0f, pad = 5.0f;
+    std::vector<std::string> lines;
+    std::istringstream paras(tip);
+    std::string para;
+    while (std::getline(paras, para)) {
+        std::string line;
+        std::istringstream words(para);
+        std::string word;
+        while (words >> word) {
+            const std::string trial = line.empty() ? word : line + " " + word;
+            if (!line.empty() && c.measureText(t, trial.c_str()).W() > maxW) {
+                lines.push_back(line);
+                line = word;
+            } else {
+                line = trial;
+            }
+        }
+        lines.push_back(line);
+    }
+    float w = 0.0f;
+    for (const std::string &l : lines)
+        w = std::max(w, c.measureText(t, l.c_str()).W());
+    const float h = lineH * static_cast<float>(lines.size());
+    float x = mMouseX, y = mMouseY + 20.0f;
+    x = std::clamp(x, 2.0f, kWidth - w - 2.0f * pad - 2.0f);
+    if (y + h + 2.0f * pad > kHeight - 2.0f)
+        y = mMouseY - h - 2.0f * pad - 4.0f;
+    const IRect box(x, y, x + w + 2.0f * pad, y + h + 2.0f * pad);
+    c.fillRect(Color(255, 250, 250, 240), box);
+    c.drawRoundRect(Color(255, 118, 118, 118), box, 0.0f, 1.0f);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const float ly = box.T + pad + lineH * static_cast<float>(i);
+        c.drawText(t, lines[i].c_str(), IRect(box.L + pad, ly, box.R - pad, ly + lineH));
+    }
+}
+
+//------------------------------------------------------------------------
+// The original's ShowMessageBox(kMB_OK) on a failed load, drawn in the panel:
+// title, the message word-wrapped to the box (explicit newlines kept, a word
+// too long for a line clipped), and an OK button.
+void NamEditorView::drawMessageBox(Canvas &c)
+{
+    const IRect b(0, 0, kWidth, kHeight);
+    c.fillRect(kBlack.withOpacity(0.67f), b);
+    const IRect box = b.centredInside(400.0f, 210.0f);
+    c.fillRoundRect(Color(255, 22, 19, 24), box, 8.0f);
+    c.drawRoundRect(Color(255, 46, 43, 52), box, 8.0f, 1.0f);
+
+    const TextStyle title = makeText(14.0f, kThemeFont, Align::Near, VAlign::Top);
+    c.drawText(title, mMessageTitle.c_str(), IRect(box.L + 16, box.T + 14, box.R - 16, box.T + 34));
+
+    const TextStyle body = makeText(12.0f, kThemeFont, Align::Near, VAlign::Top);
+    const float maxW = box.W() - 32.0f, lineH = 16.0f;
+    const IRect ok = IRect(box.MW() - 40.0f, box.B - 40.0f, box.MW() + 40.0f, box.B - 14.0f);
+    float y = box.T + 42.0f;
+    auto emit = [&](const std::string &line) {
+        if (y + lineH > ok.T - 6.0f)
+            return; // out of room: the rest is in the host's log, not here
+        c.pushClip(IRect(box.L + 16.0f, y, box.R - 16.0f, y + lineH));
+        c.drawText(body, line.c_str(), IRect(box.L + 16.0f, y, box.R - 16.0f, y + lineH));
+        c.popClip();
+        y += lineH;
+    };
+    std::istringstream paras(mMessageText);
+    std::string para;
+    while (std::getline(paras, para)) {
+        std::string line;
+        size_t pos = 0;
+        while (pos < para.size()) {
+            size_t sp = para.find(' ', pos);
+            if (sp == std::string::npos)
+                sp = para.size();
+            const std::string word = para.substr(pos, sp - pos);
+            const std::string trial = line.empty() ? word : line + " " + word;
+            if (!line.empty() && c.measureText(body, trial.c_str()).W() > maxW) {
+                emit(line);
+                line = word;
+            } else {
+                line = trial;
+            }
+            pos = sp + 1;
+        }
+        emit(line);
+    }
+
+    c.fillRoundRect(kTheme, ok, 5.0f);
+    c.drawText(makeText(13.0f, kThemeFont, Align::Center, VAlign::Middle), "OK", ok);
+}
+
+//------------------------------------------------------------------------
+// The pointer
+//------------------------------------------------------------------------
+bool NamEditorView::visible(int ctl) const
+{
+    if (ctl >= kCtlSettings && ctl <= kCtlSettingsClose) {
+        if (!mSettingsOpen)
+            return false;
+        // ModelInfoControl::Hide: never shown without a model to describe.
+        if (ctl == kCtlModelInfo)
+            return mController && mController->modelCaps().loaded;
         return true;
     }
-    for (int i = 0; i < geo::kKnobCount; ++i) {
-        if (geo::kKnobs[i].id == mEditParam) {
-            out = knobValueRect(geo::kKnobs[i]);
+    if (ctl == kCtlSlimBackdrop || ctl == kCtlSlimKnob)
+        return mSlimOpen;
+    if (ctl == kCtlSlimIcon) // hidden on a clear, and for a model that is not slimmable
+        return mController && mController->modelCaps().loaded && mController->modelCaps().slimmable;
+    if (ctl == kCtlModelClear || ctl == kCtlModelGet || ctl == kCtlCabClear || ctl == kCtlCabGet) {
+        const bool model = ctl == kCtlModelClear || ctl == kCtlModelGet;
+        bool loaded = false;
+        std::string tip;
+        browserLabel(model, loaded, tip);
+        return (ctl == kCtlModelClear || ctl == kCtlCabClear) == loaded;
+    }
+    return ctl > kCtlNone && ctl < kCtlCount;
+}
+
+// IGraphics::GetMouseControl: the resizer first, then the controls from the
+// last attached to the first, each by its own IsHit.
+int NamEditorView::hitTest(float x, float y, int *sub) const
+{
+    *sub = -1;
+    const Layout &L = mLayout;
+    const IRect b(0, 0, kWidth, kHeight);
+    const IRect resizer = mResizerRescaled
+                              ? b.fromBRHC(kResizerSize / mDrawScale, kResizerSize / mDrawScale)
+                              : b.fromBRHC(kResizerSize, kResizerSize).padded(-1.0f);
+    if (resizer.contains(x, y))
+        return kCtlResizer;
+
+    auto knobHit = [&](const KnobRects &k) {
+        if (k.value.contains(x, y)) {
+            *sub = 1;
             return true;
         }
+        if (k.widget.contains(x, y)) {
+            *sub = 0;
+            return true;
+        }
+        return false;
+    };
+    for (int ctl = kCtlCount - 1; ctl > kCtlNone; --ctl) {
+        if (ctl == kCtlResizer || !visible(ctl))
+            continue;
+        bool hit = false;
+        switch (ctl) {
+            case kCtlSlimKnob:
+                hit = knobHit(L.slim);
+                break;
+            case kCtlSlimBackdrop:
+            case kCtlSettings:
+                hit = b.contains(x, y);
+                break;
+            case kCtlSettingsClose:
+                hit = L.settingsClose.contains(x, y);
+                break;
+            case kCtlAboutNotices:
+            case kCtlAboutDev:
+            case kCtlAboutVersion:
+            case kCtlAboutBy:
+            case kCtlAboutNam:
+                hit = L.aboutRows[ctl - kCtlAboutNam].contains(x, y);
+                break;
+            case kCtlAbout:
+                hit = L.about.contains(x, y);
+                break;
+            case kCtlModelInfo:
+                hit = L.modelInfo.contains(x, y);
+                break;
+            case kCtlOutputMode:
+                for (int i = 0; i < 3 && !hit; ++i) {
+                    if (L.outputButtons[i].contains(x, y)) {
+                        *sub = i;
+                        hit = true;
+                    }
+                }
+                break;
+            case kCtlCalSwitch:
+                hit = L.cal.widget.contains(x, y);
+                break;
+            case kCtlInputLevel:
+                hit = L.inputLevel.contains(x, y);
+                break;
+            case kCtlSettingsTitle:
+                hit = L.settingsTitle.contains(x, y);
+                break;
+            case kCtlGear:
+                hit = L.gear.contains(x, y);
+                break;
+            case kCtlOutMeter:
+                hit = L.outMeter.contains(x, y);
+                break;
+            case kCtlInMeter:
+                hit = L.inMeter.contains(x, y);
+                break;
+            case kCtlNgSwitch:
+                hit = L.ng.widget.contains(x, y);
+                break;
+            case kCtlEqSwitch:
+                hit = L.eq.widget.contains(x, y);
+                break;
+            case kCtlCabSwitch:
+                hit = L.cabSwitch.contains(x, y);
+                break;
+            case kCtlSlimIcon:
+                hit = L.slimIcon.contains(x, y);
+                break;
+            case kCtlModelIcon:
+                hit = L.modelIcon.contains(x, y);
+                break;
+            case kCtlTitle:
+                hit = L.title.contains(x, y);
+                break;
+            default:
+                if (ctl >= kCtlKnob0 && ctl <= kCtlKnob5) {
+                    hit = knobHit(L.knobs[ctl - kCtlKnob0]);
+                } else if (ctl >= kCtlModelLoad && ctl <= kCtlModelGet) {
+                    const BrowserRects &r = L.model;
+                    const IRect rects[6] = {r.load, r.prev,       r.next,
+                                            r.name, r.clearOrGet, r.clearOrGet};
+                    hit = rects[ctl - kCtlModelLoad].contains(x, y);
+                } else if (ctl >= kCtlCabLoad && ctl <= kCtlCabGet) {
+                    const BrowserRects &r = L.cab;
+                    const IRect rects[6] = {r.load, r.prev,       r.next,
+                                            r.name, r.clearOrGet, r.clearOrGet};
+                    hit = rects[ctl - kCtlCabLoad].contains(x, y);
+                }
+                break;
+        }
+        if (hit)
+            return ctl;
+    }
+    return kCtlNone;
+}
+
+void NamEditorView::setHover(int ctl, int sub)
+{
+    if (ctl == mHover && sub == mHoverSub)
+        return;
+    if (ctl != mHover)
+        mHoverSince = Clock::now();
+    mHover = ctl;
+    mHoverSub = sub;
+    updateCursor();
+    invalidate();
+}
+
+// The original's cursors: hidden while a knob is dragged, the resize arrow
+// over its corner, and a hand over a link.
+void NamEditorView::updateCursor()
+{
+    if (mDragParam)
+        setCursor(PointerShape::Hidden);
+    else if (mResizing || mHover == kCtlResizer)
+        setCursor(PointerShape::SizeNWSE);
+    else if (mHover == kCtlAboutNam || mHover == kCtlAboutDev || mHover == kCtlAboutNotices)
+        setCursor(PointerShape::Hand);
+    else
+        setCursor(PointerShape::Arrow);
+}
+
+const char *NamEditorView::tooltipFor(int ctl, std::string &storage) const
+{
+    switch (ctl) {
+        case kCtlModelGet:
+            return "Get NAM Models";
+        case kCtlCabGet:
+            return "Get cabs";
+        case kCtlModelName:
+        case kCtlCabName: {
+            bool loaded = false;
+            browserLabel(ctl == kCtlModelName, loaded, storage);
+            return storage.c_str();
+        }
+        case kCtlInputLevel:
+            return kInputLevelTooltip;
+        case kCtlOutputMode:
+            return kOutputModeTooltip;
+        default:
+            return nullptr;
+    }
+}
+
+bool NamEditorView::isParamControl(int ctl, Vst::ParamID &id) const
+{
+    if (ctl >= kCtlKnob0 && ctl <= kCtlKnob5) {
+        id = kKnobIds[ctl - kCtlKnob0];
+        return true;
+    }
+    switch (ctl) {
+        case kCtlSlimKnob:
+            id = kSlimId;
+            return true;
+        case kCtlNgSwitch:
+            id = kNoiseGateOnId;
+            return true;
+        case kCtlEqSwitch:
+            id = kToneStackOnId;
+            return true;
+        case kCtlCabSwitch:
+            id = kCabToggleId;
+            return true;
+        case kCtlCalSwitch:
+            id = kCalibrateInputId;
+            return true;
+        case kCtlInputLevel:
+            id = kInputCalibrationLevelId;
+            return true;
+        case kCtlOutputMode:
+            id = kOutputModeId;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// IGraphics::PopupHostContextMenuForParam: a right click on a parameter's
+// control asks the host for its menu (automation, MIDI learn, ...). The
+// original adds no items of its own.
+void NamEditorView::popupContextMenu(Vst::ParamID id, float x, float y)
+{
+    if (!mController)
+        return;
+    FUnknownPtr<Vst::IComponentHandler3> handler(mController->getComponentHandler());
+    if (!handler)
+        return;
+    Vst::ParamID param = id;
+    Vst::IContextMenu *menu = handler->createContextMenu(this, &param);
+    if (!menu)
+        return;
+    const float s = deviceScale();
+    menu->popup(static_cast<UCoord>(x * s), static_cast<UCoord>(y * s));
+    menu->release();
+}
+
+//------------------------------------------------------------------------
+void NamEditorView::onMouseMove(int x, int y, unsigned mods)
+{
+    const float s = deviceScale();
+    const float fx = static_cast<float>(x) / s, fy = static_cast<float>(y) / s;
+    const bool moved = fx != mMouseX || fy != mMouseY;
+    mMouseX = fx;
+    mMouseY = fy;
+    mPointerInside = true;
+
+    // IGraphics::OnDragResize: the scale that puts the corner under the
+    // pointer, from where the drag began.
+    if (mResizing) {
+        const float cs = contentScale() > 0.0f ? contentScale() : 1.0f;
+        const float sx = static_cast<float>(x) / cs / mResizeDownX;
+        const float sy = static_cast<float>(y) / cs / mResizeDownY;
+        const float scale = std::clamp(std::min(sx, sy), kMinDrawScale, kMaxDrawScale);
+        if (scale != mDrawScale) {
+            const float previous = mDrawScale;
+            mDrawScale = scale;
+            mResizerRescaled = true;
+            const int w = static_cast<int>(kWidth * scale * cs);
+            const int h = static_cast<int>(kHeight * scale * cs);
+            if (requestResize(w, h)) {
+                if (mController)
+                    mController->setEditorScale(scale);
+            } else {
+                mDrawScale = previous;
+            }
+            invalidate();
+        }
+        return;
+    }
+    if (mEntryDragging) {
+        textEntryMouse(fx, true);
+        return;
+    }
+    // IKnobControlBase::OnMouseDrag: the travel over the drag bounds' height,
+    // geared, and clipped as it goes.
+    if (mDragParam) {
+        const double gearing = isFine(mods) ? kGearing * kFineGearingFactor : kGearing;
+        mDragValue += static_cast<double>(mDragLastY - fy) / mDragHeight / gearing;
+        mDragValue = std::clamp(mDragValue, 0.0, 1.0);
+        mDragLastY = fy;
+        if (mController) {
+            mController->setParamNormalized(mDragParam, mDragValue);
+            mController->performEdit(mDragParam, mDragValue);
+        }
+        invalidate();
+        return;
+    }
+    // A button held on a control keeps the pointer: nothing else hovers.
+    if (mCaptured != kCtlNone)
+        return;
+    if (mBrowser.isOpen() || mMessageOpen) {
+        setHover(kCtlNone, -1);
+        return;
+    }
+    int sub = -1;
+    const int ctl = hitTest(fx, fy, &sub);
+    // Moving restarts a tooltip's wait, as resting is what shows one.
+    if (moved && ctl == mHover)
+        mHoverSince = Clock::now();
+    setHover(ctl, sub);
+}
+
+void NamEditorView::onMouseLeave()
+{
+    mPointerInside = false;
+    if (mCaptured == kCtlNone && !mDragParam && !mResizing)
+        setHover(kCtlNone, -1);
+    invalidate();
+}
+
+//------------------------------------------------------------------------
+void NamEditorView::onMouseDown(int x, int y, int button, unsigned mods, bool doubleClick)
+{
+    // Left and right only: the original has no use for the middle button.
+    if (button != 1 && button != 3)
+        return;
+    const float s = deviceScale();
+    const float fx = static_cast<float>(x) / s, fy = static_cast<float>(y) / s;
+    mMouseX = fx;
+    mMouseY = fy;
+    mHoverSince = Clock::now(); // a click hides the tooltip until the pointer rests again
+
+    // The message box is modal, as the original's is: its OK button closes
+    // it, and nothing behind it takes the click.
+    if (mMessageOpen) {
+        const IRect box = IRect(0, 0, kWidth, kHeight).centredInside(400.0f, 210.0f);
+        const IRect ok(box.MW() - 40.0f, box.B - 40.0f, box.MW() + 40.0f, box.B - 14.0f);
+        if (button == 1 && ok.contains(fx, fy)) {
+            mMessageOpen = false;
+            invalidate();
+        }
+        return;
+    }
+    // So is the file browser, as the original's file dialog and menu are.
+    if (mBrowser.isOpen()) {
+        if (button != 1)
+            return;
+        const FileBrowser::Result r = mBrowser.handleClick(fx, fy);
+        if (r == FileBrowser::Result::Chosen && mController) {
+            if (mBrowserForModel)
+                mController->setModelFile(mBrowser.chosenPath().c_str());
+            else
+                mController->setIrFile(mBrowser.chosenPath().c_str());
+        }
+        invalidate();
+        return;
+    }
+    // ITextEntryControl takes every click while it is open: outside it, the
+    // click commits the edit and goes no further.
+    if (textEntryOpen()) {
+        if (!mEntryRect.contains(fx, fy)) {
+            commitTextEdit();
+            return;
+        }
+        setKeyboardFocus(true);
+        if (button == 1) {
+            if (doubleClick) {
+                mEntrySelStart = 0;
+                mEntrySelEnd = mEntryCursor = mEntryText.size();
+            } else {
+                textEntryMouse(fx, false);
+                mEntryDragging = true;
+            }
+            invalidate();
+        }
+        return;
+    }
+
+    int sub = -1;
+    const int ctl = hitTest(fx, fy, &sub);
+    setHover(ctl, sub);
+    if (ctl == kCtlNone)
+        return;
+    Vst::ParamID id = 0;
+    if (button == 3 && isParamControl(ctl, id)) {
+        popupContextMenu(id, fx, fy);
+        return;
+    }
+    mCaptured = ctl;
+    clickControl(ctl, sub, fx, fy, doubleClick, mods);
+}
+
+// Each control's OnMouseDown (or OnMouseDblClick, for the controls that tell
+// the two apart: the knobs and the resizer).
+void NamEditorView::clickControl(int ctl, int sub, float x, float y, bool doubleClick,
+                                 unsigned /*mods*/)
+{
+    const Layout &L = mLayout;
+    if ((ctl >= kCtlKnob0 && ctl <= kCtlKnob5) || ctl == kCtlSlimKnob) {
+        const Vst::ParamID id = ctl == kCtlSlimKnob ? kSlimId : kKnobIds[ctl - kCtlKnob0];
+        const KnobRects &k = ctl == kCtlSlimKnob ? L.slim : L.knobs[ctl - kCtlKnob0];
+        if (doubleClick)
+            resetParam(id); // IVKnobControl::OnMouseDblClick -> SetValueToDefault
+        else if (sub == 1)
+            beginTextEdit(ctl, id, k.value, kValueText, displayText(id, false));
+        else
+            beginKnobDrag(ctl, id, y);
+        return;
+    }
+    switch (ctl) {
+        case kCtlNgSwitch:
+            toggleSwitch(ctl, kNoiseGateOnId);
+            break;
+        case kCtlEqSwitch:
+            toggleSwitch(ctl, kToneStackOnId);
+            break;
+        case kCtlCalSwitch:
+            toggleSwitch(ctl, kCalibrateInputId);
+            break;
+        case kCtlCabSwitch:
+            editParam(kCabToggleId, switchOn(kCabToggleId) ? 0.0 : 1.0);
+            break;
+        case kCtlModelLoad:
+        case kCtlModelPrev:
+        case kCtlModelNext:
+        case kCtlModelName:
+        case kCtlModelClear:
+        case kCtlCabLoad:
+        case kCtlCabPrev:
+        case kCtlCabNext:
+        case kCtlCabName:
+        case kCtlCabClear:
+        case kCtlSlimIcon:
+            press(ctl); // DefaultClickActionFunc: the action follows the animation
+            break;
+        case kCtlModelGet:
+        case kCtlCabGet:
+            openUrl(kGetUrl);
+            break;
+        case kCtlGear:
+            showSettings(true);
+            break;
+        case kCtlSettingsClose:
+            showSettings(false);
+            break;
+        case kCtlInputLevel:
+            // IEditableTextControl: the whole string, typed over.
+            beginTextEdit(ctl, kInputCalibrationLevelId, L.inputLevel, kHelpCentre,
+                          inputLevelText());
+            break;
+        case kCtlOutputMode:
+            if (sub >= 0) {
+                editParam(kOutputModeId, sub * 0.5);
+                mSplash = true; // SplashClickActionFunc
+                mSplashStart = Clock::now();
+                mSplashX = x;
+                mSplashY = y;
+            }
+            break;
+        case kCtlAboutNam:
+            openUrl(kNamUrl);
+            mUrlClicked[0] = true;
+            break;
+        case kCtlAboutDev:
+            openUrl(kDevUrl);
+            mUrlClicked[1] = true;
+            break;
+        case kCtlAboutNotices:
+            openNotices();
+            mUrlClicked[2] = true;
+            break;
+        case kCtlSlimBackdrop:
+            showSlim(false);
+            break;
+        case kCtlResizer:
+            if (doubleClick) { // ICornerResizerControl::OnMouseDblClick: back to 1x
+                mDrawScale = 1.0f;
+                mResizerRescaled = true;
+                if (mController)
+                    mController->setEditorScale(1.0f);
+                requestResize(static_cast<int>(kWidth * contentScale()),
+                              static_cast<int>(kHeight * contentScale()));
+            } else {
+                mResizing = true;
+                mResizeDownX = x > 0.0f ? x : 1.0f;
+                mResizeDownY = y > 0.0f ? y : 1.0f;
+                updateCursor();
+            }
+            break;
+        default:
+            break; // labels, art and meters: the click lands on them and stops
+    }
+    invalidate();
+}
+
+void NamEditorView::onMouseUp(int x, int y, int button)
+{
+    if (button != 1 && button != 3)
+        return;
+    const float s = deviceScale();
+    const float fx = static_cast<float>(x) / s, fy = static_cast<float>(y) / s;
+    if (mEntryDragging) {
+        textEntryMouse(fx, true);
+        mEntryDragging = false;
+        return;
+    }
+    releaseControl();
+    int sub = -1;
+    const int ctl = (mBrowser.isOpen() || mMessageOpen) ? kCtlNone : hitTest(fx, fy, &sub);
+    setHover(ctl, sub);
+    updateCursor();
+}
+
+void NamEditorView::releaseControl()
+{
+    if (mDragParam) {
+        // IKnobControlBase::OnMouseUp: the cursor comes back where it left.
+        lockPointer(false);
+        if (mController)
+            mController->endEdit(mDragParam);
+        mDragParam = 0;
+    }
+    mResizing = false;
+    mCaptured = kCtlNone;
+    invalidate();
+}
+
+//------------------------------------------------------------------------
+// IKnobControlBase::OnMouseWheel: whatever knob is under the pointer, by 1%
+// a notch, or 0.1% with Shift or Ctrl.
+void NamEditorView::onMouseWheel(int x, int y, int delta, unsigned mods)
+{
+    if (mBrowser.isOpen()) {
+        if (mBrowser.handleWheel(delta))
+            invalidate();
+        return;
+    }
+    if (mMessageOpen || textEntryOpen() || mDragParam || mResizing)
+        return;
+    const float s = deviceScale();
+    int sub = -1;
+    const int ctl = hitTest(static_cast<float>(x) / s, static_cast<float>(y) / s, &sub);
+    Vst::ParamID id = 0;
+    if (!(ctl >= kCtlKnob0 && ctl <= kCtlKnob5) && ctl != kCtlSlimKnob)
+        return;
+    isParamControl(ctl, id);
+    const double step = delta * (isFine(mods) ? kFineWheelStep : kWheelStep);
+    editParam(id, std::clamp(paramValue(id) + step, 0.0, 1.0));
+    invalidate();
+}
+
+//------------------------------------------------------------------------
+// Keys
+//------------------------------------------------------------------------
+// The SDK's route: a host that passes keys to the view lands here, and one
+// that does not reaches the same handler through onKeyDownNative instead. Only
+// one of them can carry a given key -- while the editor holds the X focus the
+// host never sees it -- so a key is never handled twice.
+tresult PLUGIN_API NamEditorView::onKeyDown(char16 key, int16 keyCode, int16 modifiers)
+{
+    return onKeyDownNative(key, keyCode, modifiers) ? kResultTrue : kResultFalse;
+}
+
+bool NamEditorView::onKeyDownNative(char16 key, int16 keyCode, int16 modifiers)
+{
+    if (textEntryOpen())
+        return handleTextKey(key, keyCode, modifiers);
+    if (mMessageOpen) {
+        if (keyCode == KEY_RETURN || keyCode == KEY_ENTER || keyCode == KEY_ESCAPE) {
+            mMessageOpen = false;
+            invalidate();
+            return true;
+        }
+        return false;
+    }
+    if (mBrowser.isOpen()) {
+        if (keyCode == KEY_ESCAPE) {
+            mBrowser.close();
+            invalidate();
+            return true;
+        }
+        return false;
+    }
+    // NAMSettingsPageControl::OnKeyDown. iPlug2 gives a key to the control
+    // under the pointer, so Escape closes the page from its own background.
+    if (keyCode == KEY_ESCAPE && mSettingsOpen && mHover == kCtlSettings) {
+        showSettings(false);
+        return true;
     }
     return false;
 }
 
 //------------------------------------------------------------------------
-// Full-window settings overlay (matches the original layout): title + close at
-// top, input calibration on the left, output mode on the right, and a
-// model-info / credits band along the bottom.
-void NamEditorView::drawSettings(Canvas &c)
+// Animation, tooltips and the cursor's blink, at the original's 60 Hz.
+void NamEditorView::onTick()
 {
-    c.setColor(0x161318);
-    c.fillRect(c.bounds());
-    c.setColor(0x2E2B34);
-    c.setPenSize(1.0f);
-    c.strokeRoundRect(Rect::fromLTRB(8, 8, geo::kWinW - 8, geo::kWinH - 8), 10.0f);
+    bool animating = false;
+    for (int ctl = 0; ctl < kCtlCount; ++ctl) {
+        if (!mPressActive[ctl])
+            continue;
+        if (elapsedFraction(mPressStart[ctl]) > 1.0f) {
+            mPressActive[ctl] = false;
+            pressEnded(ctl);
+        }
+        animating = true;
+    }
+    for (SwitchAnim *a : {&mNgAnim, &mEqAnim, &mCalAnim}) {
+        if (a->active) {
+            if (elapsedFraction(a->start) > 1.0f)
+                a->active = false;
+            animating = true;
+        }
+    }
+    if (mSplash) {
+        if (elapsedFraction(mSplashStart) > 1.0f)
+            mSplash = false;
+        animating = true;
+    }
+    if (animating)
+        invalidate();
 
-    // Title + close.
-    c.setColor(geo::kTextColor);
-    c.setFont(Font::Title);
-    c.setFontSize(24);
-    c.drawString("SETTINGS", (geo::kWinW - c.stringWidth("SETTINGS")) / 2.0f, 68);
-    c.setFont(Font::Body);
-
-    const Rect close = settingsCloseBox();
-    c.setColor(geo::kDimColor);
-    c.setPenSize(2.0f);
-    c.strokeLine(close.left(), close.top(), close.right(), close.bottom());
-    c.strokeLine(close.left(), close.bottom(), close.right(), close.top());
-    c.setPenSize(1.0f);
-
-    // --- Input calibration (left) ---
-    const Rect val = calValueRect();
-    if (cairo_surface_t *ib = mImages.get("InputLevelBackground"))
-        c.drawImage(ib, val);
-    // Both halves of this block are gated together on the capture's
-    // "input_level_dbu", matching the original plug-in: it derives one
-    // disableInputCalibrationControls flag from HasInputLevel() and applies it
-    // to the Calibrate Input toggle and the level box in the same breath.
-    if (editing(kInputCalibrationLevelId)) {
-        drawEditField(c, val, 13, val.top() + 18);
-    } else {
-        const std::string calText = paramText(kInputCalibrationLevelId);
-        c.setFontSize(13);
-        c.setColor(calibrateInputAvailable() ? geo::kTextColor : 0x5A5760);
-        c.drawString(calText.c_str(), val.left() + (val.w - c.stringWidth(calText.c_str())) / 2.0f,
-                     val.top() + 18);
+    // The text entry's cursor: a repaint at each edge of its blink.
+    if (textEntryOpen()) {
+        const bool on = (Clock::now() - mEntryBlink) % kBlinkPeriod < kBlinkOn;
+        if (on != mEntryCursorShown) {
+            mEntryCursorShown = on;
+            invalidate();
+        }
     }
 
-    const Rect tog = calibrateToggleRect();
-    const bool calOn = paramValue(kCalibrateInputId) > 0.5;
-    c.setColor(calibrateInputAvailable() && calOn ? geo::kAzure : 0x2A2730);
-    c.fillRoundRect(tog, geo::kToggleH / 2.0f);
-    const float hs = 18.0f;
-    const float hx = calOn ? tog.right() - hs - 2.0f : tog.left() + 2.0f;
-    const Rect handle(hx, tog.top() + 2.0f, hs, hs);
-    if (cairo_surface_t *sw = mImages.get("SlideSwitchHandle"))
-        c.drawImage(sw, handle);
-
-    c.setFontSize(12);
-    c.setColor(calibrateInputAvailable() ? geo::kTextColor : 0x5A5760);
-    c.drawString("Calibrate Input", val.left() + (val.w - c.stringWidth("Calibrate Input")) / 2.0f,
-                 tog.bottom() + 16);
-
-    // --- Output mode (right) ---
-    c.setFontSize(13);
-    c.setColor(geo::kTextColor);
-    c.drawString("Output Mode", 340, 200);
-    const char *modes[3] = {"Raw", "Normalized", "Calibrated"};
-    const int cur = static_cast<int>(paramValue(kOutputModeId) * 2.0 + 0.5);
-    c.setFontSize(12);
-    // The modes are annotated, never disabled. A mode whose metadata is absent
-    // is a no-op in the DSP -- applyDsp leaves the gain at unity, which is what
-    // Raw does -- so refusing the click buys nothing and takes a working mode
-    // away from any capture whose metadata we read differently than the user
-    // expects. The original plug-in reaches the same place from the other
-    // direction: its OutputModeControl only ever rewrites the two labels, and
-    // both of its attempts to call SetDisabled on the radio group are commented
-    // out, one of them with "FIXME -- need to disable only the normalized
-    // model". Say what is missing, then let the user choose.
-    for (int i = 0; i < 3; ++i) {
-        const Rect row = outputModeRow(i);
-        const float dotX = row.left() + 8, dotY = row.top() + 11;
-        c.setColor(geo::kAzure);
-        c.strokeEllipse(dotX, dotY, 6, 6);
-        if (i == cur)
-            c.fillEllipse(dotX, dotY, 3, 3);
-        c.setColor(geo::kTextColor);
-        std::string label(modes[i]);
-        if (!outputModeSupported(i))
-            label += " [Not supported by model]";
-        c.drawString(label.c_str(), row.left() + 22, row.top() + 16);
+    // A tooltip appears once the pointer has rested long enough.
+    std::string storage;
+    const bool tooltip = mPointerInside && tooltipFor(mHover, storage) &&
+                         Clock::now() - mHoverSince >= kTooltipDelay;
+    if (tooltip != mTooltipShown) {
+        mTooltipShown = tooltip;
+        invalidate();
     }
-
-    // --- Bottom band: separator + model info (left) + credits (right) ---
-    c.setColor(0x2A2730);
-    c.strokeLine(24, 306, geo::kWinW - 24, 306);
-    c.setFontSize(11);
-    c.setColor(geo::kDimColor);
-    std::string model;
-    const bool haveModel = filePath(true, model);
-    c.drawString("Model information:", 28, 326);
-    c.drawString(haveModel ? baseName(model) : "(no model loaded)", 28, 342);
-
-    c.drawString("NAMix — Neural Amp Modeler for Linux", 300, 326);
-    c.drawString("© 2026 rations · MIT License", 300, 342);
-    c.drawString("Based on NeuralAmpModelerPlugin by Steven Atkinson", 300, 358);
-    c.setColor(geo::kAzure);
-    c.drawString("www.neuralampmodeler.com", 300, 374);
 }
 
-//------------------------------------------------------------------------
-void NamEditorView::drawSlimOverlay(Canvas &c)
+void NamEditorView::press(int ctl)
 {
-    dimPanel(c);
-    drawKnobBody(c, paramValue(kSlimId), geo::kSlimKnobCX, geo::kSlimKnobCY, geo::kSlimKnobR);
-    c.setColor(geo::kTextColor);
-    c.setFont(Font::Title);
-    c.setFontSize(15);
-    c.drawString("Slim", geo::kSlimKnobCX - c.stringWidth("Slim") / 2.0f,
-                 geo::kSlimKnobCY - geo::kSlimKnobR - 12);
-    c.setFont(Font::Body);
-    c.setFontSize(11);
-    c.setColor(geo::kDimColor);
-    const char *hint = "click outside to close";
-    c.drawString(hint, geo::kSlimKnobCX - c.stringWidth(hint) / 2.0f,
-                 geo::kSlimKnobCY + geo::kSlimKnobR + 26);
+    mPressActive[ctl] = true;
+    mPressStart[ctl] = Clock::now();
+    invalidate();
+}
+
+// The animation-end actions NAMFileBrowserControl::OnAttached and the slim
+// icon set.
+void NamEditorView::pressEnded(int ctl)
+{
+    switch (ctl) {
+        case kCtlModelLoad:
+        case kCtlModelName:
+            openBrowser(true);
+            break;
+        case kCtlCabLoad:
+        case kCtlCabName:
+            openBrowser(false);
+            break;
+        case kCtlModelPrev:
+            cycleFile(true, -1);
+            break;
+        case kCtlModelNext:
+            cycleFile(true, +1);
+            break;
+        case kCtlCabPrev:
+            cycleFile(false, -1);
+            break;
+        case kCtlCabNext:
+            cycleFile(false, +1);
+            break;
+        case kCtlModelClear:
+            clearFile(true);
+            break;
+        case kCtlCabClear:
+            clearFile(false);
+            break;
+        case kCtlSlimIcon:
+            if (visible(kCtlSlimIcon))
+                showSlim(true);
+            break;
+        default:
+            break;
+    }
+}
+
+NamEditorView::SwitchAnim *NamEditorView::animFor(int ctl)
+{
+    switch (ctl) {
+        case kCtlNgSwitch:
+            return &mNgAnim;
+        case kCtlEqSwitch:
+            return &mEqAnim;
+        case kCtlCalSwitch:
+            return &mCalAnim;
+        default:
+            return nullptr;
+    }
 }
 
 //------------------------------------------------------------------------
@@ -596,494 +1712,111 @@ void NamEditorView::editParam(Vst::ParamID id, double norm)
     mController->setParamNormalized(id, norm);
     mController->performEdit(id, norm);
     mController->endEdit(id);
-}
-
-void NamEditorView::nudgeParam(Vst::ParamID id, double delta)
-{
-    double norm = paramValue(id) + delta;
-    norm = norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm);
-    editParam(id, norm);
     invalidate();
 }
 
-// Double-click returns a control to its parameter's own default, as the
-// original's knobs do (IControl::OnMouseDblClick -> SetValueToDefault).
+// IControl::SetValueToDefault.
 void NamEditorView::resetParam(Vst::ParamID id)
 {
     if (!mController)
         return;
     if (const Vst::Parameter *p = mController->getParameterObject(id))
         editParam(id, p->getInfo().defaultNormalizedValue);
-    invalidate();
 }
 
-void NamEditorView::startDrag(Vst::ParamID id, float y, float range)
+// IKnobControlBase::OnMouseDown: the drag's height is half the knob's width
+// (GetKnobDragBounds), and the cursor hides and stays put while it lasts.
+void NamEditorView::beginKnobDrag(int ctl, Vst::ParamID id, float y)
 {
     if (!mController)
         return;
+    const IRect &w =
+        ctl == kCtlSlimKnob ? mLayout.slim.widget : mLayout.knobs[ctl - kCtlKnob0].widget;
+    const IRect drag =
+        w.W() > w.H() ? w.centredInside(w.H() / 2.0f, w.H()) : w.centredInside(w.W(), w.W() / 2.0f);
+    mDragHeight = drag.H() > 0.0f ? drag.H() : 1.0f;
     mDragParam = id;
+    mDragValue = paramValue(id);
     mDragLastY = y;
-    mDragRange = range > 1.0f ? range : 1.0f;
-    mDragNorm = paramValue(id);
     mController->beginEdit(id);
-    // No explicit pointer grab is needed: X delivers an implicit grab to the
-    // window that saw the ButtonPress for as long as the button is held, so
-    // motion outside the editor still arrives here.
+    lockPointer(true);
+    updateCursor();
 }
 
-//------------------------------------------------------------------------
-void NamEditorView::onMouseDown(int x, int y, int button, unsigned /*mods*/, bool doubleClick)
+// ISwitchControlBase::OnMouseDown, and IVSlideSwitchControl's 100 ms slide
+// from the old position to the new.
+void NamEditorView::toggleSwitch(int ctl, Vst::ParamID id)
 {
-    if (button != 1) // left button only, as on the original
-        return;
-    const float fx = static_cast<float>(x), fy = static_cast<float>(y);
-    mMouseX = fx;
-    mMouseY = fy;
-
-    // An open field keeps a click inside it -- and takes the keyboard back,
-    // in case the host took it away -- while a click anywhere else commits it
-    // and then goes on to do whatever it was aimed at.
-    Rect field;
-    if (editFieldRect(field)) {
-        if (field.contains(fx, fy)) {
-            setKeyboardFocus(true);
-            return;
-        }
-        commitTextEdit();
+    const SwitchRects &s =
+        ctl == kCtlNgSwitch ? mLayout.ng : (ctl == kCtlEqSwitch ? mLayout.eq : mLayout.cal);
+    const int idx = switchOn(id) ? 1 : 0;
+    if (SwitchAnim *a = animFor(ctl)) {
+        a->from = s.widget.subRectHorizontal(2, idx);
+        a->to = s.widget.subRectHorizontal(2, 1 - idx);
+        a->start = Clock::now();
+        a->active = true;
     }
-
-    // The file browser captures input while open.
-    if (mBrowser.isOpen()) {
-        const FileBrowser::Result r = mBrowser.handleClick(fx, fy);
-        if (r == FileBrowser::Result::Chosen && mController) {
-            if (mBrowserForModel)
-                mController->setModelFile(mBrowser.chosenPath().c_str());
-            else
-                mController->setIrFile(mBrowser.chosenPath().c_str());
-        }
-        invalidate();
-        return;
-    }
-
-    // Slim overlay captures input while open.
-    if (mSlimOpen) {
-        if (hitCircle(fx, fy, geo::kSlimKnobCX, geo::kSlimKnobCY, geo::kSlimKnobR)) {
-            if (doubleClick)
-                resetParam(kSlimId);
-            else
-                startDrag(kSlimId, fy, kDragGearing * 2.0f * geo::kSlimKnobR);
-        } else {
-            mSlimOpen = false; // click outside dismisses
-        }
-        invalidate();
-        return;
-    }
-    // Settings overlay captures input while open.
-    if (mSettingsOpen) {
-        handleSettingsClick(fx, fy);
-        return;
-    }
-
-    // Gear -> open settings.
-    if (hitCircle(fx, fy, geo::kGearCX, geo::kGearCY, geo::kGearR + 4)) {
-        mSettingsOpen = true;
-        invalidate();
-        return;
-    }
-    // Slim icon (slimmable models only) -> open slim overlay.
-    if (slimAvailable()) {
-        const Rect si(geo::kSlimIconX, geo::kSlimIconY, geo::kSlimIconW, geo::kSlimIconH);
-        if (si.contains(fx, fy)) {
-            mSlimOpen = true;
-            invalidate();
-            return;
-        }
-    }
-
-    // Knobs: a vertical drag on the face, a double-click on it to reset, and
-    // a click on the readout below it to type a value -- the three ways the
-    // original's IVKnobControl offers.
-    for (int i = 0; i < geo::kKnobCount; ++i) {
-        const geo::KnobSpec &k = geo::kKnobs[i];
-        if (hitCircle(fx, fy, k.cx, k.cy, k.r)) {
-            if (doubleClick)
-                resetParam(k.id);
-            else
-                startDrag(k.id, fy, kDragGearing * 2.0f * k.r);
-            return;
-        }
-        if (knobValueRect(k).contains(fx, fy)) {
-            beginTextEdit(k.id);
-            return;
-        }
-    }
-    // Toggles.
-    for (int i = 0; i < geo::kToggleCount; ++i) {
-        const geo::ToggleSpec &t = geo::kToggles[i];
-        const Rect pill(t.cx - geo::kToggleW / 2.0f, t.cy - geo::kToggleH / 2.0f, geo::kToggleW,
-                        geo::kToggleH);
-        if (pill.contains(fx, fy)) {
-            editParam(t.id, paramValue(t.id) > 0.5 ? 0.0 : 1.0);
-            invalidate();
-            return;
-        }
-    }
-    // File rows.
-    if (handleFileRowClick(geo::kModelRow, fx, fy, true))
-        return;
-    handleFileRowClick(geo::kIrRow, fx, fy, false);
+    editParam(id, idx ? 0.0 : 1.0);
 }
 
-//------------------------------------------------------------------------
-// The drag accumulates from the last position rather than measuring from the
-// first, as the original's does, so pressing or releasing Shift mid-drag
-// changes the gearing from that point on instead of making the knob jump.
-// The accumulator is clamped too, so overshooting an end costs no travel on
-// the way back.
-void NamEditorView::onMouseMove(int x, int y, unsigned mods)
+void NamEditorView::showSettings(bool show)
 {
-    mMouseX = static_cast<float>(x);
-    mMouseY = static_cast<float>(y);
-    if (!mDragParam || !mController)
-        return;
-    const float fy = static_cast<float>(y);
-    const float range = mDragRange * (isFine(mods) ? kFineDragFactor : 1.0f);
-    mDragNorm += static_cast<double>(mDragLastY - fy) / range;
-    mDragNorm = mDragNorm < 0.0 ? 0.0 : (mDragNorm > 1.0 ? 1.0 : mDragNorm);
-    mDragLastY = fy;
-    mController->setParamNormalized(mDragParam, mDragNorm);
-    mController->performEdit(mDragParam, mDragNorm);
+    mSettingsOpen = show;
+    int sub = -1;
+    setHover(hitTest(mMouseX, mMouseY, &sub), sub);
     invalidate();
 }
 
-void NamEditorView::onMouseUp(int /*x*/, int /*y*/, int button)
+void NamEditorView::showSlim(bool show)
 {
-    if (button != 1)
-        return;
-    if (mDragParam && mController) {
-        mController->endEdit(mDragParam);
-        mDragParam = 0;
-    }
-}
-
-//------------------------------------------------------------------------
-// Wheel adjusts whatever is under the cursor (wheel up = increase).
-void NamEditorView::onMouseWheel(int x, int y, int delta, unsigned mods)
-{
-    const float fx = static_cast<float>(x), fy = static_cast<float>(y);
-    const bool fine = isFine(mods);
-    const double step = delta * (fine ? kFineWheelStep : kWheelStep);
-
-    if (mBrowser.isOpen()) {
-        if (mBrowser.handleWheel(delta))
-            invalidate();
-        return;
-    }
-    if (mSlimOpen) {
-        if (hitCircle(fx, fy, geo::kSlimKnobCX, geo::kSlimKnobCY, geo::kSlimKnobR))
-            nudgeParam(kSlimId, step);
-        return;
-    }
-    if (mSettingsOpen) {
-        if (calibrateInputAvailable() && calValueRect().contains(fx, fy) &&
-            !editing(kInputCalibrationLevelId)) {
-            const double db = delta * (fine ? kCalFineWheelDb : kCalWheelDb);
-            nudgeParam(kInputCalibrationLevelId, db / (ranges::kCalMax - ranges::kCalMin));
-        }
-        return;
-    }
-    for (int i = 0; i < geo::kKnobCount; ++i) {
-        const geo::KnobSpec &k = geo::kKnobs[i];
-        if (hitCircle(fx, fy, k.cx, k.cy, k.r)) {
-            nudgeParam(k.id, step);
-            return;
-        }
-    }
-}
-
-//------------------------------------------------------------------------
-void NamEditorView::handleSettingsClick(float x, float y)
-{
-    if (settingsCloseBox().inset(-6.0f).contains(x, y)) {
-        mSettingsOpen = false;
-        invalidate();
-        return;
-    }
-    // Output mode (index 0/1/2 -> normalized 0/0.5/1). Every mode is
-    // selectable; the ones the capture has no metadata for say so in their
-    // label and behave as Raw. See drawSettings for why none of them is
-    // refused.
-    for (int i = 0; i < 3; ++i) {
-        if (outputModeRow(i).contains(x, y)) {
-            editParam(kOutputModeId, i * 0.5);
-            invalidate();
-            return;
-        }
-    }
-    // The toggle and the level are gated together -- see drawSettings.
-    if (calibrateInputAvailable()) {
-        if (calibrateToggleRect().contains(x, y)) {
-            editParam(kCalibrateInputId, paramValue(kCalibrateInputId) > 0.5 ? 0.0 : 1.0);
-            invalidate();
-            return;
-        }
-        // Typed, as the original's InputLevelControl is: an interface level
-        // is read off a spec sheet and entered, not found by feel.
-        if (calValueRect().contains(x, y))
-            beginTextEdit(kInputCalibrationLevelId);
-    }
-}
-
-//------------------------------------------------------------------------
-// Typed values
-//------------------------------------------------------------------------
-void NamEditorView::beginTextEdit(Vst::ParamID id)
-{
-    if (!mController || id == 0 || editing(id))
-        return;
-    commitTextEdit();
-    mEditParam = id;
-    // Seeded with the value as the readout shows it, without the unit, and
-    // selected, so typing replaces it and the arrow keys keep it to adjust.
-    mEditText = paramText(id);
-    if (mEditText.size() > kEditMaxChars)
-        mEditText.resize(kEditMaxChars);
-    mEditCaret = mEditText.size();
-    mEditSelectAll = true;
-    // Held for exactly as long as the field is open: every exit from it runs
-    // through commitTextEdit() or cancelTextEdit(), which hand it back.
-    setKeyboardFocus(true);
+    mSlimOpen = show;
+    int sub = -1;
+    setHover(hitTest(mMouseX, mMouseY, &sub), sub);
     invalidate();
 }
 
-void NamEditorView::commitTextEdit()
+void NamEditorView::showMessage(const std::string &title, const std::string &text)
 {
-    if (mEditParam == 0)
-        return;
-    const Vst::ParamID id = mEditParam;
-    std::string text = mEditText;
-    cancelTextEdit();
-    if (!mController)
-        return;
-
-    // Parsed here rather than by Parameter::fromString, whose sscanf("%lf")
-    // follows the host's LC_NUMERIC: under a locale that writes 2,5 it would
-    // read "2.5" as 2. std::from_chars ignores the locale, and both decimal
-    // marks are accepted so either habit works. from_chars takes no leading
-    // '+', so one is dropped first.
-    std::replace(text.begin(), text.end(), ',', '.');
-    const char *begin = text.c_str();
-    if (*begin == '+')
-        ++begin;
-    double plain = 0.0;
-    const std::from_chars_result r = std::from_chars(begin, text.c_str() + text.size(), plain);
-    // Text that is not a number -- an emptied field, a lone "-" -- is a user
-    // part-way through an edit, not a request for the minimum, so the
-    // parameter keeps its value.
-    if (r.ec != std::errc() || r.ptr == begin)
-        return;
-    Vst::Parameter *p = mController->getParameterObject(id);
-    if (!p)
-        return;
-    // Clamped rather than refused: the readout redraws at the limit, which
-    // says what was set. No isfinite() check is needed (and under this
-    // target's -ffast-math it would fold away): only [0-9.,+-] can be typed,
-    // at most kEditMaxChars of them, so the value is always finite.
-    const double lo = p->toPlain(0.0), hi = p->toPlain(1.0);
-    plain = std::clamp(plain, std::min(lo, hi), std::max(lo, hi));
-    editParam(id, p->toNormalized(plain));
+    mMessageTitle = title;
+    mMessageText = text;
+    mMessageOpen = true;
+    setHover(kCtlNone, -1);
     invalidate();
 }
 
-void NamEditorView::cancelTextEdit()
-{
-    if (mEditParam == 0)
-        return;
-    mEditParam = 0;
-    mEditText.clear();
-    mEditCaret = 0;
-    mEditSelectAll = false;
-    setKeyboardFocus(false);
-    invalidate();
-}
-
-// One key. Returns whether it was consumed, which is the whole contract: the
-// SDK warns that answering kResultTrue for a key that was not handled blocks
-// the host's own key commands, and in a DAW the space bar is one of those.
-bool NamEditorView::handleTextKey(char16 key, int16 keyCode, int16 modifiers)
-{
-    if (mEditParam == 0)
-        return false;
-
-    switch (keyCode) {
-        case KEY_RETURN:
-        case KEY_ENTER:
-        case KEY_TAB:
-            commitTextEdit();
-            return true;
-        case KEY_ESCAPE:
-            cancelTextEdit();
-            return true;
-        case KEY_BACK:
-            if (mEditSelectAll) {
-                mEditSelectAll = false;
-                mEditText.clear();
-                mEditCaret = 0;
-            } else if (mEditCaret > 0) {
-                mEditText.erase(--mEditCaret, 1);
-            }
-            invalidate();
-            return true;
-        case KEY_DELETE:
-            if (mEditSelectAll) {
-                mEditSelectAll = false;
-                mEditText.clear();
-                mEditCaret = 0;
-            } else if (mEditCaret < mEditText.size()) {
-                mEditText.erase(mEditCaret, 1);
-            }
-            invalidate();
-            return true;
-        // Moving the caret says "edit this rather than replace it": the
-        // selection drops, the text stays, and the caret lands at the end the
-        // arrow points at.
-        case KEY_LEFT:
-            if (mEditSelectAll)
-                mEditCaret = 0;
-            else if (mEditCaret > 0)
-                --mEditCaret;
-            mEditSelectAll = false;
-            invalidate();
-            return true;
-        case KEY_RIGHT:
-            if (mEditSelectAll)
-                mEditCaret = mEditText.size();
-            else if (mEditCaret < mEditText.size())
-                ++mEditCaret;
-            mEditSelectAll = false;
-            invalidate();
-            return true;
-        case KEY_HOME:
-            mEditSelectAll = false;
-            mEditCaret = 0;
-            invalidate();
-            return true;
-        case KEY_END:
-            mEditSelectAll = false;
-            mEditCaret = mEditText.size();
-            invalidate();
-            return true;
-        default:
-            break;
-    }
-
-    // Shift is part of typing (it is set for '+' on most layouts); only the
-    // command modifiers are refused, so Ctrl-S still reaches the host.
-    const int16 kCommandMods = static_cast<int16>(kAlternateKey | kCommandKey | kControlKey);
-    if ((modifiers & kCommandMods) != 0)
-        return false;
-
-    char16 ch = key;
-    // For a host that fills in only the virtual code: keycodes.h encodes the
-    // digits as '0' + VKEY_FIRST_ASCII, and VirtualKeyCodeToChar undoes it.
-    if ((ch < 0x20 || ch > 0x7E) && keyCode >= VKEY_FIRST_ASCII)
-        ch = static_cast<char16>(VirtualKeyCodeToChar(static_cast<uint8>(keyCode)));
-    if (ch < 0x20 || ch > 0x7E)
-        return false;
-    // Consumed either way from here: the field has the keyboard, so a
-    // character it will not take must still not reach the host's commands.
-    const bool numeric =
-        (ch >= '0' && ch <= '9') || ch == '.' || ch == ',' || ch == '-' || ch == '+';
-    if (!numeric)
-        return true;
-    if (mEditSelectAll) {
-        mEditSelectAll = false;
-        mEditText.clear();
-        mEditCaret = 0;
-    }
-    if (mEditText.size() >= kEditMaxChars)
-        return true;
-    mEditText.insert(mEditCaret, 1, static_cast<char>(ch));
-    ++mEditCaret;
-    invalidate();
-    return true;
-}
-
-// The SDK's route: a host that passes keys to the view lands here, and one
-// that does not reaches handleTextKey through onKeyDownNative instead. Only
-// one of them can carry a given key -- while the editor holds the X focus the
-// host never sees it -- so a key is never handled twice.
-tresult PLUGIN_API NamEditorView::onKeyDown(char16 key, int16 keyCode, int16 modifiers)
-{
-    return handleTextKey(key, keyCode, modifiers) ? kResultTrue : kResultFalse;
-}
-
-bool NamEditorView::onKeyDownNative(char16 key, int16 keyCode, int16 modifiers)
-{
-    return handleTextKey(key, keyCode, modifiers);
-}
-
-//------------------------------------------------------------------------
-bool NamEditorView::handleFileRowClick(const geo::FileRow &row, float x, float y, bool model)
-{
-    const Rect rect(row.x, row.y, row.w, row.h);
-    if (!rect.contains(x, y))
-        return false;
-
-    std::string path;
-    const bool loaded = filePath(model, path);
-
-    const Rect prevBox = Rect::fromLTRB(row.x + 30, row.y + 3, row.x + 50, row.y + row.h - 3);
-    const Rect nextBox = Rect::fromLTRB(row.x + 50, row.y + 3, row.x + 70, row.y + row.h - 3);
-    const Rect rightBox =
-        Rect::fromLTRB(row.x + row.w - 28, row.y + 3, row.x + row.w - 4, row.y + row.h - 3);
-
-    if (prevBox.contains(x, y)) {
-        cycleFile(model, -1);
-        return true;
-    }
-    if (nextBox.contains(x, y)) {
-        cycleFile(model, +1);
-        return true;
-    }
-    if (rightBox.contains(x, y)) {
-        if (loaded) { // clear (x)
-            if (mController) {
-                if (model)
-                    mController->setModelFile("");
-                else
-                    mController->setIrFile("");
-            }
-            invalidate();
-        } else { // globe -> the model/IR download page
-            openUrl("https://www.neuralampmodeler.com");
-        }
-        return true;
-    }
-
-    // Anywhere else on the row opens the browser.
-    openBrowser(model);
-    return true;
-}
-
-//------------------------------------------------------------------------
+// The original's file dialog (the load button, or the name before anything is
+// loaded) and its menu of the folder's files (the name once something is):
+// both are this browser here, opened at the row's file.
 void NamEditorView::openBrowser(bool model)
 {
     std::string current;
-    filePath(model, current);
+    browsePath(model, current);
     mBrowserForModel = model;
-    mBrowser.open(current, model ? "nam" : "wav",
-                  model ? "Select a model" : "Select an impulse response");
+    mBrowser.open(current, model ? kModelExtensions : kCabExtensions,
+                  model ? "Select a model" : "Select a cab (.wav or .nam)");
+    setHover(kCtlNone, -1);
     invalidate();
 }
 
-//------------------------------------------------------------------------
-// Cycle to the previous/next same-extension file in the loaded file's
-// directory (alphabetical). No-op when nothing is loaded.
+void NamEditorView::clearFile(bool model)
+{
+    if (!mController)
+        return;
+    if (model)
+        mController->setModelFile("");
+    else
+        mController->setIrFile("");
+    invalidate();
+}
+
+// The previous/next file the row accepts in the folder of the file it shows
+// -- the loaded one, or the one that just failed, as the original's browser
+// keeps its place on a failed file -- in alphabetical order, wrapping round.
+// No-op when the row shows nothing.
 void NamEditorView::cycleFile(bool model, int dir)
 {
     std::string current;
-    if (!filePath(model, current))
+    if (!browsePath(model, current))
         return;
 
     std::error_code ec;
@@ -1091,7 +1824,6 @@ void NamEditorView::cycleFile(bool model, int dir)
     const fs::path parent = curPath.parent_path();
     if (parent.empty())
         return;
-    const char *ext = model ? "nam" : "wav";
 
     std::vector<std::string> files;
     fs::directory_iterator it(parent, fs::directory_options::skip_permission_denied, ec);
@@ -1099,11 +1831,12 @@ void NamEditorView::cycleFile(bool model, int dir)
         return;
     for (const fs::directory_entry &entry : it) {
         const std::string name = entry.path().filename().string();
-        const size_t dot = name.find_last_of('.');
-        if (dot != std::string::npos && strcasecmp(name.c_str() + dot + 1, ext) == 0)
+        std::error_code fileError;
+        if (!name.empty() && name[0] != '.' && entry.is_regular_file(fileError) &&
+            FileBrowser::matchesExtension(name, model ? kModelExtensions : kCabExtensions))
             files.push_back(entry.path().string());
     }
-    if (files.size() < 2)
+    if (files.empty())
         return;
     std::sort(files.begin(), files.end());
 
@@ -1146,94 +1879,344 @@ void NamEditorView::openUrl(const char *url)
     }
 }
 
+// ThirdPartyNoticesControl: the notices file shipped with the plug-in, opened
+// with the desktop's viewer, or a message saying it could not be.
+void NamEditorView::openNotices()
+{
+    const std::string &res = resourceDir();
+    const std::string path = res.empty() ? std::string() : res + "/ThirdPartyNotices.txt";
+    bool found = false;
+    if (!path.empty()) {
+        if (FILE *f = fopen(path.c_str(), "rb")) {
+            fclose(f);
+            found = true;
+        }
+    }
+    if (found)
+        openUrl(path.c_str());
+    else
+        showMessage("Third party notices", "Could not open ThirdPartyNotices.txt.");
+}
+
+//------------------------------------------------------------------------
+// Typed values (ITextEntryControl)
+//------------------------------------------------------------------------
+// CreateTextEntry: the seed selected whole, the cursor at its start.
+void NamEditorView::beginTextEdit(int ctl, Vst::ParamID id, const IRect &r, const TextStyle &t,
+                                  const std::string &seed)
+{
+    if (!mController)
+        return;
+    commitTextEdit();
+    mEntryCtl = ctl;
+    mEntryParam = id;
+    mEntryRect = r;
+    mEntryStyle = t;
+    mEntryText = seed;
+    mEntrySelStart = 0;
+    mEntrySelEnd = seed.size();
+    mEntryCursor = 0;
+    mEntryUndo.clear();
+    mEntryBlink = Clock::now();
+    textEntryChanged();
+    // Held for exactly as long as the field is open: every exit from it runs
+    // through commitTextEdit() or cancelTextEdit(), which hand it back.
+    setKeyboardFocus(true);
+    setHover(kCtlNone, -1);
+    invalidate();
+}
+
+// IGraphics::SetControlValueAfterTextEdit -> IParam::StringToValue: the text
+// read as atof() reads it -- its leading number, or 0 when there is none --
+// and constrained to the parameter's range. Read in the classic locale, so a
+// decimal point works under any locale the host runs in.
+void NamEditorView::commitTextEdit()
+{
+    if (!textEntryOpen())
+        return;
+    const Vst::ParamID id = mEntryParam;
+    const std::string text = mEntryText;
+    cancelTextEdit();
+    if (!mController)
+        return;
+    Vst::Parameter *p = mController->getParameterObject(id);
+    if (!p)
+        return;
+    std::istringstream in(text);
+    in.imbue(std::locale::classic());
+    double plain = 0.0;
+    if (!(in >> plain))
+        plain = 0.0;
+    const double lo = p->toPlain(0.0), hi = p->toPlain(1.0);
+    plain = std::clamp(plain, std::min(lo, hi), std::max(lo, hi));
+    editParam(id, p->toNormalized(plain));
+}
+
+void NamEditorView::cancelTextEdit()
+{
+    if (!textEntryOpen())
+        return;
+    mEntryCtl = kCtlNone;
+    mEntryParam = 0;
+    mEntryText.clear();
+    mEntryWidths.clear();
+    mEntryUndo.clear();
+    mEntryDragging = false;
+    setKeyboardFocus(false);
+    int sub = -1;
+    setHover(hitTest(mMouseX, mMouseY, &sub), sub);
+    invalidate();
+}
+
+// FillCharWidthCache / MeasureCharWidth: each character's width is the
+// measured width of it and the one before it, less that of the one before.
+void NamEditorView::textEntryChanged()
+{
+    mEntryWidths.assign(mEntryText.size(), 0.0f);
+    for (size_t i = 0; i < mEntryText.size(); ++i) {
+        const std::string one(1, mEntryText[i]);
+        if (i == 0) {
+            mEntryWidths[i] = measure(mEntryStyle, one.c_str()).W();
+        } else {
+            const std::string prev(1, mEntryText[i - 1]);
+            mEntryWidths[i] = measure(mEntryStyle, (prev + one).c_str()).W() -
+                              measure(mEntryStyle, prev.c_str()).W();
+        }
+    }
+    invalidate();
+}
+
+float NamEditorView::textEntryX(size_t i) const
+{
+    float total = 0.0f;
+    for (float w : mEntryWidths)
+        total += w;
+    float x = mEntryRect.L;
+    if (mEntryStyle.align == Align::Center)
+        x = mEntryRect.MW() - total * 0.5f;
+    else if (mEntryStyle.align == Align::Far)
+        x = mEntryRect.R - total;
+    for (size_t k = 0; k < i && k < mEntryWidths.size(); ++k)
+        x += mEntryWidths[k];
+    return x;
+}
+
+// stb_textedit_click / stb_textedit_drag: the cursor to the nearest boundary,
+// and a drag selecting from where it began.
+void NamEditorView::textEntryMouse(float x, bool drag)
+{
+    size_t best = 0;
+    float bestDist = std::fabs(x - textEntryX(0));
+    for (size_t i = 1; i <= mEntryText.size(); ++i) {
+        const float d = std::fabs(x - textEntryX(i));
+        if (d < bestDist) {
+            bestDist = d;
+            best = i;
+        }
+    }
+    if (!drag)
+        mEntrySelStart = best;
+    mEntrySelEnd = best;
+    mEntryCursor = best;
+    invalidate();
+}
+
+void NamEditorView::replaceSelection(const std::string &with)
+{
+    mEntryUndo.push_back(mEntryText);
+    const size_t s0 = std::min(mEntrySelStart, mEntrySelEnd);
+    const size_t s1 = std::max(mEntrySelStart, mEntrySelEnd);
+    if (s0 != s1) {
+        mEntryText.erase(s0, s1 - s0);
+        mEntryCursor = s0;
+    }
+    mEntryText.insert(mEntryCursor, with);
+    mEntryCursor += with.size();
+    mEntrySelStart = mEntrySelEnd = mEntryCursor;
+    textEntryChanged();
+}
+
+// ITextEntryControl::OnKeyDown. Return commits, Escape dismisses, Tab is left
+// alone; a number takes digits, a sign, a point and spaces, and any other key
+// is swallowed. Cut, copy and paste are not carried over: the X clipboard
+// would need selection handling this editor does not have.
+bool NamEditorView::handleTextKey(char16 key, int16 keyCode, int16 modifiers)
+{
+    if (!textEntryOpen())
+        return false;
+    const bool shift = (modifiers & kShiftKey) != 0;
+    const bool ctrl = (modifiers & kCommandKey) != 0;
+    const size_t s0 = std::min(mEntrySelStart, mEntrySelEnd);
+    const size_t s1 = std::max(mEntrySelStart, mEntrySelEnd);
+    const bool selection = s0 != s1;
+
+    if (ctrl) {
+        const char16 k = (key >= 'a' && key <= 'z') ? static_cast<char16>(key - 'a' + 'A') : key;
+        if (k == 'A') {
+            mEntrySelStart = 0;
+            mEntrySelEnd = mEntryCursor = mEntryText.size();
+            invalidate();
+            return true;
+        }
+        if (k == 'Z') {
+            if (!shift && !mEntryUndo.empty()) {
+                mEntryText = mEntryUndo.back();
+                mEntryUndo.pop_back();
+                mEntryCursor = std::min(mEntryCursor, mEntryText.size());
+                mEntrySelStart = mEntrySelEnd = mEntryCursor;
+                textEntryChanged();
+            }
+            return true;
+        }
+        if (k == 'X' || k == 'C' || k == 'V')
+            return true;
+    }
+
+    // Moving: with Shift the selection follows the cursor; without, a
+    // selection collapses to the end the key points at.
+    auto moveTo = [&](size_t pos, bool towardsStart) {
+        if (shift) {
+            if (!selection)
+                mEntrySelStart = mEntryCursor;
+            mEntryCursor = pos;
+            mEntrySelEnd = pos;
+        } else {
+            mEntryCursor = selection ? (towardsStart ? s0 : s1) : pos;
+            mEntrySelStart = mEntrySelEnd = mEntryCursor;
+        }
+        invalidate();
+        return true;
+    };
+    switch (keyCode) {
+        case KEY_RETURN:
+        case KEY_ENTER:
+            commitTextEdit();
+            return true;
+        case KEY_ESCAPE:
+            cancelTextEdit();
+            return true;
+        case KEY_TAB:
+            return false;
+        case KEY_LEFT:
+        case KEY_UP: // a single line: up is left, as stb_textedit has it
+            return moveTo(mEntryCursor > 0 ? mEntryCursor - 1 : 0, true);
+        case KEY_RIGHT:
+        case KEY_DOWN:
+            return moveTo(std::min(mEntryCursor + 1, mEntryText.size()), false);
+        case KEY_HOME:
+            return moveTo(0, true);
+        case KEY_END:
+            return moveTo(mEntryText.size(), false);
+        case KEY_PAGEUP:
+        case KEY_PAGEDOWN:
+            return true;
+        case KEY_BACK:
+            if (selection) {
+                replaceSelection("");
+            } else if (mEntryCursor > 0) {
+                mEntryUndo.push_back(mEntryText);
+                mEntryText.erase(--mEntryCursor, 1);
+                mEntrySelStart = mEntrySelEnd = mEntryCursor;
+                textEntryChanged();
+            }
+            return true;
+        case KEY_DELETE:
+            if (selection) {
+                replaceSelection("");
+            } else if (mEntryCursor < mEntryText.size()) {
+                mEntryUndo.push_back(mEntryText);
+                mEntryText.erase(mEntryCursor, 1);
+                textEntryChanged();
+            }
+            return true;
+        default:
+            break;
+    }
+
+    char16 ch = key;
+    // For a host that fills in only the virtual code: keycodes.h encodes the
+    // digits as '0' + VKEY_FIRST_ASCII, and VirtualKeyCodeToChar undoes it.
+    if ((ch < 0x20 || ch > 0x7E) && (keyCode >= VKEY_FIRST_ASCII || keyCode == KEY_SPACE))
+        ch = static_cast<char16>(VirtualKeyCodeToChar(static_cast<uint8>(keyCode)));
+    const bool allowed =
+        (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.' || ch == ' ';
+    if (allowed && !ctrl)
+        replaceSelection(std::string(1, static_cast<char>(ch)));
+    return true;
+}
+
 //------------------------------------------------------------------------
 // Controller callbacks (host run-loop thread)
 //------------------------------------------------------------------------
 void NamEditorView::ParamChanged(Vst::ParamID id, Vst::ParamValue value)
 {
+    // The meters show what the processor last sent: it does the original's
+    // peak-and-average smoothing itself (meterenvelope.h).
     if (id == kInputMeterId) {
-        if (static_cast<float>(value) > mInDisp)
-            mInDisp = static_cast<float>(value); // fast attack; the tick releases
+        if (static_cast<float>(value) != mInMeter) {
+            mInMeter = static_cast<float>(value);
+            invalidate();
+        }
         return;
     }
-    if (id == kOutputMeterId) {
-        if (static_cast<float>(value) > mOutDisp)
-            mOutDisp = static_cast<float>(value);
+    if (id == kOutputMeterId || id == kOutputMeterRightId) {
+        float &m = id == kOutputMeterId ? mOutMeterL : mOutMeterR;
+        if (static_cast<float>(value) != m) {
+            m = static_cast<float>(value);
+            invalidate();
+        }
         return;
     }
     invalidate();
 }
 
-// What the loaded capture states about its own levels. The caps are read from
-// the controller on every call rather than copied here, so a panel opened over
-// a capture that was loaded before it describes that capture and not the
-// defaults. The two output predicates only choose a label; only
-// calibrateInputAvailable() takes controls away, and it takes both of them.
-bool NamEditorView::normalizedSupported() const
-{
-    if (!mController)
-        return true;
-    const ModelCaps &caps = mController->modelCaps();
-    return !caps.loaded || caps.hasLoudness;
-}
-
-bool NamEditorView::calibratedSupported() const
-{
-    if (!mController)
-        return true;
-    const ModelCaps &caps = mController->modelCaps();
-    return !caps.loaded || caps.hasOutputLevel;
-}
-
-bool NamEditorView::calibrateInputAvailable() const
-{
-    if (!mController)
-        return true;
-    const ModelCaps &caps = mController->modelCaps();
-    return !caps.loaded || caps.hasInputLevel;
-}
-
-bool NamEditorView::outputModeSupported(int mode) const
-{
-    if (mode == 0)
-        return true; // Raw compensates for nothing, so nothing can be missing
-    return mode == 1 ? normalizedSupported() : calibratedSupported();
-}
-
-// Slim is not gated the way the output controls are: it is an icon that opens
-// an overlay, not a control to grey, and a capture that is not slimmable has
-// no size to choose. So this asks whether the loaded model IS slimmable, and
-// an empty slot answers no.
-bool NamEditorView::slimAvailable() const
-{
-    return mController && mController->modelCaps().slimmable;
-}
-
-//------------------------------------------------------------------------
 void NamEditorView::ModelCapsChanged()
 {
-    // A load can take the Slim control away underneath an open overlay: load a
-    // non-slimmable capture while it is up and the icon that opened it is
-    // gone. Shut it, as the original plug-in hides its own overlay when the
-    // model it belongs to goes away. Nothing is lost by closing — the knob
-    // publishes each edit as it is made.
-    if (mSlimOpen && !slimAvailable())
+    if (mController && mController->modelCaps().loaded) {
+        applyModelCaps();
+        // _UpdateControlsFromModel hides the slim icon for a model that is
+        // not slimmable; its overlay goes with it here.
+        if (!mController->modelCaps().slimmable)
+            mSlimOpen = false;
+    } else {
+        // The model was cleared: the original hides the slim icon and its
+        // overlay, and the model information, and leaves the rest.
         mSlimOpen = false;
-    // Likewise the dBu box, which a capture without "input_level_dbu"
-    // disables: a value typed for it must not land after it has gone.
-    if (editing(kInputCalibrationLevelId) && !calibrateInputAvailable())
+    }
+    // A capture without "input_level_dbu" disables the dBu box: a value typed
+    // for it must not land after that.
+    if (mEntryCtl == kCtlInputLevel && mCalibrationDisabled)
         cancelTextEdit();
+    int sub = -1;
+    setHover(hitTest(mMouseX, mMouseY, &sub), sub);
+    invalidate();
+}
+
+void NamEditorView::LoadStatusChanged()
+{
+    std::string title, text;
+    if (mController && mController->takeLoadError(title, text))
+        showMessage(title, text);
     invalidate();
 }
 
 //------------------------------------------------------------------------
-// ~15 dB/s release at 30 Hz, matching the original meter.
-void NamEditorView::onTick()
+void NamEditorView::onResized(int /*width*/, int /*height*/)
 {
-    mInDisp *= 0.944f;
-    mOutDisp *= 0.944f;
-    if (mInDisp > 0.002f || mOutDisp > 0.002f)
-        invalidate();
+    // The value readouts are measured at the new scale, as the original's
+    // controls are laid out again (OnResize) whenever it resizes.
+    mLayoutValid = false;
+    invalidate();
+}
+
+// IGraphics::SetScreenScale: a new screen scale resizes the window to keep
+// the panel's size on screen, and picks the art for it.
+void NamEditorView::onContentScaleChanged(float scale)
+{
+    requestResize(static_cast<int>(kWidth * mDrawScale * scale),
+                  static_cast<int>(kHeight * mDrawScale * scale));
+    mLayoutValid = false;
+    invalidate();
 }
 
 } // namespace NAMix

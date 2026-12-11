@@ -32,15 +32,27 @@ constexpr float kListH = kPanelH - kHeaderH - kFooterH;
 // Close box, top-right of the overlay.
 constexpr Rect kCloseBox(kPanelX + kPanelW - 30.0f, kPanelY + 14.0f, 16.0f, 16.0f);
 
-bool endsWithExtension(const std::string &name, const std::string &ext)
+} // namespace
+
+//------------------------------------------------------------------------
+bool FileBrowser::matchesExtension(const std::string &name, const std::string &extensions)
 {
     const size_t dot = name.find_last_of('.');
     if (dot == std::string::npos || dot + 1 >= name.size())
         return false;
-    return strcasecmp(name.c_str() + dot + 1, ext.c_str()) == 0;
+    const char *ext = name.c_str() + dot + 1;
+    size_t pos = 0;
+    while (pos < extensions.size()) {
+        size_t end = extensions.find(' ', pos);
+        if (end == std::string::npos)
+            end = extensions.size();
+        const std::string want = extensions.substr(pos, end - pos);
+        if (!want.empty() && strcasecmp(ext, want.c_str()) == 0)
+            return true;
+        pos = end + 1;
+    }
+    return false;
 }
-
-} // namespace
 
 //------------------------------------------------------------------------
 void FileBrowser::open(const std::string &startPath, const std::string &extension,
@@ -93,7 +105,7 @@ void FileBrowser::listDirectory()
             std::error_code dirEc;
             if (entry.is_directory(dirEc))
                 dirs.push_back({name, true});
-            else if (endsWithExtension(name, mExt))
+            else if (matchesExtension(name, mExt))
                 files.push_back({name, false});
         }
     }
@@ -183,7 +195,18 @@ void FileBrowser::draw(Canvas &c)
     }
     if (mEntries.empty()) {
         c.setColor(geo::kDimColor);
-        const std::string msg = "No ." + mExt + " files here";
+        // "wav nam" -> "No .wav or .nam files here"
+        std::string kinds;
+        size_t pos = 0;
+        while (pos < mExt.size()) {
+            size_t end = mExt.find(' ', pos);
+            if (end == std::string::npos)
+                end = mExt.size();
+            if (end > pos)
+                kinds += (kinds.empty() ? "." : " or .") + mExt.substr(pos, end - pos);
+            pos = end + 1;
+        }
+        const std::string msg = "No " + kinds + " files here";
         c.drawString(msg.c_str(), kPanelX + kRowIndent, kListTop + kRowH);
     }
     c.popClip();

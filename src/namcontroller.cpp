@@ -6,9 +6,11 @@
 
 #include "base/source/fstreamer.h"
 #include "pluginterfaces/base/ibstream.h"
-#include "pluginterfaces/base/ustring.h"
+#include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/ivstmessage.h"
+#include "public.sdk/source/vst/utility/stringconvert.h"
 
+#include <algorithm>
 #include <cstring>
 
 using namespace Steinberg;
@@ -26,13 +28,25 @@ tresult PLUGIN_API NamController::initialize(FUnknown *context)
     if (result != kResultOk)
         return result;
 
+#if defined(NAMIX_LV2_UI)
+    mApiName = "LV2";
+#else
+    // NAMix's own standalone names itself; any other host is a DAW.
+    if (FUnknownPtr<Vst::IHostApplication> host = FUnknownPtr<Vst::IHostApplication>(context)) {
+        Vst::String128 name = {};
+        if (host->getName(name) == kResultOk &&
+            Vst::StringConvert::convert(name) == kStandaloneHostName)
+            mApiName = "APP";
+    }
+#endif
+
     parameters.addParameter(STR16("Bypass"), nullptr, 1, 0.0,
                             Vst::ParameterInfo::kCanAutomate | Vst::ParameterInfo::kIsBypass,
                             kBypassId);
 
     auto *inGain =
-        new Vst::RangeParameter(STR16("Input Gain"), kInputGainId, STR16("dB"), ranges::kGainMin,
-                                ranges::kGainMax, ranges::kGainDefault);
+        new Vst::RangeParameter(STR16("Input Gain"), kInputGainId, STR16("dB"),
+                                ranges::kInputGainMin, ranges::kInputGainMax, ranges::kGainDefault);
     inGain->setPrecision(1);
     parameters.addParameter(inGain);
 
@@ -99,6 +113,11 @@ tresult PLUGIN_API NamController::initialize(FUnknown *context)
     calLevel->setPrecision(1);
     parameters.addParameter(calLevel);
 
+    // Cab on/off (the original's "IRToggle"): bypasses the loaded cab, and
+    // with it the cab's latency, tail and WAV level compensation.
+    parameters.addParameter(STR16("Cab On"), nullptr, 1, 1.0, Vst::ParameterInfo::kCanAutomate,
+                            kCabToggleId);
+
     // Input/output level meters (processor -> editor via output parameter
     // changes). Hidden and read-only: never automated, never persisted,
     // invisible to generic parameter UIs.
@@ -108,6 +127,9 @@ tresult PLUGIN_API NamController::initialize(FUnknown *context)
     parameters.addParameter(STR16("Output Meter"), nullptr, 0, 0.0,
                             Vst::ParameterInfo::kIsReadOnly | Vst::ParameterInfo::kIsHidden,
                             kOutputMeterId);
+    parameters.addParameter(STR16("Output Meter Right"), nullptr, 0, 0.0,
+                            Vst::ParameterInfo::kIsReadOnly | Vst::ParameterInfo::kIsHidden,
+                            kOutputMeterRightId);
 
     return kResultOk;
 }
@@ -121,7 +143,7 @@ tresult PLUGIN_API NamController::setComponentState(IBStream *state)
     IBStreamer streamer(state, kLittleEndian);
 
     int32 version = 0;
-    if (!streamer.readInt32(version) || version < 1 || version > 3)
+    if (!streamer.readInt32(version) || version < 1 || version > 4)
         return kResultFalse;
 
     const Vst::ParamID ids[10] = {
@@ -131,6 +153,9 @@ tresult PLUGIN_API NamController::setComponentState(IBStream *state)
         double v = 0;
         if (!streamer.readDouble(v))
             return kResultFalse;
+        // Before version 4, input gain was stored over the -40 .. +40 dB range.
+        if (id == kInputGainId && version < 4)
+            v = ranges::legacyInputGainNorm(v);
         setParamNormalized(id, v);
     }
     if (version >= 2) { // v2 appends Slim
@@ -148,6 +173,10 @@ tresult PLUGIN_API NamController::setComponentState(IBStream *state)
         setParamNormalized(kCalibrateInputId, calOn);
         setParamNormalized(kInputCalibrationLevelId, calLevel);
     }
+    double cabOn = 1.0; // v4 appends Cab On; older states had the cab always on
+    if (version >= 4 && !streamer.readDouble(cabOn))
+        return kResultFalse;
+    setParamNormalized(kCabToggleId, cabOn);
 
     if (char8 *modelPath = streamer.readStr8()) {
         mModelPath = modelPath;
@@ -158,18 +187,6 @@ tresult PLUGIN_API NamController::setComponentState(IBStream *state)
         delete[] irPath;
     }
     return kResultOk;
-}
-
-//------------------------------------------------------------------------
-// Retitle a parameter in place and let the host re-read the titles. This is
-// what a generic (host-drawn) parameter UI shows in place of the editor's
-// greyed-out controls: a capture without the feature shows e.g. "Slim (n/a)".
-void NamController::retitleParam(Vst::ParamID tag, const char *title)
-{
-    Vst::Parameter *param = parameters.getParameter(tag);
-    if (!param)
-        return;
-    UString(param->getInfo().title, USTRINGSIZE(param->getInfo().title)).fromAscii(title);
 }
 
 //------------------------------------------------------------------------
@@ -190,35 +207,121 @@ tresult PLUGIN_API NamController::notify(Vst::IMessage *message)
         mCaps.hasLoudness = hasLoud != 0;
         mCaps.hasInputLevel = hasIn != 0;
         mCaps.hasOutputLevel = hasOut != 0;
+        double sampleRate = 0.0;
+        attrs->getFloat(kCapsSampleRateAttr, sampleRate);
+        mCaps.sampleRate = sampleRate;
 
-        // With no model loaded there is no metadata to be missing, so the
-        // titles make no claim about it: "(n/a)" on a fresh instance reads
-        // as a broken plug-in rather than as an empty slot.
-        const bool slimNa = mCaps.loaded && !mCaps.slimmable;
-        const bool calNa = mCaps.loaded && !mCaps.hasInputLevel;
-        retitleParam(kSlimId, slimNa ? "Slim (n/a)" : "Slim");
-        retitleParam(kCalibrateInputId, calNa ? "Calibrate Input (n/a)" : "Calibrate Input");
-        retitleParam(kInputCalibrationLevelId,
-                     calNa ? "Input Calibration Level (n/a)" : "Input Calibration Level");
-        // Normalized needs "loudness"; Calibrated needs "output_level_dbu".
-        // Name whichever mode the capture cannot actually offer.
-        const char *outTitle = "Output Mode";
-        if (mCaps.loaded && !mCaps.hasLoudness && !mCaps.hasOutputLevel)
-            outTitle = "Output Mode (raw only)";
-        else if (mCaps.loaded && !mCaps.hasOutputLevel)
-            outTitle = "Output Mode (no calibrated)";
-        else if (mCaps.loaded && !mCaps.hasLoudness)
-            outTitle = "Output Mode (no normalized)";
-        retitleParam(kOutputModeId, outTitle);
-        if (componentHandler)
-            componentHandler->restartComponent(Vst::kParamTitlesChanged);
         // Let the editor repaint the model-gated controls; it reads the new
         // caps back out of modelCaps() as it draws.
         if (mView)
             mView->ModelCapsChanged();
         return kResultOk;
     }
+    if (id && strcmp(id, kMsgLatency) == 0) {
+        int64 model = 0, cab = 0, restart = 0;
+        Vst::IAttributeList *attrs = message->getAttributes();
+        attrs->getInt(kLatencyModelAttr, model);
+        attrs->getInt(kLatencyCabAttr, cab);
+        attrs->getInt(kLatencyRestartAttr, restart);
+        mModelLatency = static_cast<int32>(model);
+        mCabLatency = static_cast<int32>(cab);
+        updateLatency(restart != 0);
+        return kResultOk;
+    }
+    if (id && strcmp(id, kMsgLoadResult) == 0) {
+        handleLoadResult(message->getAttributes());
+        return kResultOk;
+    }
     return EditController::notify(message);
+}
+
+//------------------------------------------------------------------------
+namespace
+{
+std::string readString(Vst::IAttributeList *attrs, const char *key)
+{
+    const void *data = nullptr;
+    uint32 size = 0;
+    if (attrs->getBinary(key, data, size) != kResultOk || !data)
+        return {};
+    // Bounded: an attribute is processor output, but the LV2 build carries it
+    // through a host, and a path longer than any file system allows is noise.
+    return std::string(static_cast<const char *>(data), std::min<uint32>(size, 65536));
+}
+} // namespace
+
+// What a load did, as the original reports it: a file that failed is shown
+// as "(FAILED) name" in its row, and a load the user asked for also says why.
+// A failed load the user asked for leaves the previous file in effect; one
+// from saved state keeps the saved path, so the "current" path is taken from
+// the processor rather than assumed.
+void NamController::handleLoadResult(Vst::IAttributeList *attrs)
+{
+    int64 slot = 0, ok = 0, user = 0;
+    attrs->getInt(kLoadSlotAttr, slot);
+    attrs->getInt(kLoadOkAttr, ok);
+    attrs->getInt(kLoadUserAttr, user);
+    if (slot != kLoadSlotModel && slot != kLoadSlotCab)
+        return;
+    const bool model = slot == kLoadSlotModel;
+    const std::string path = readString(attrs, kLoadPathAttr);
+    const std::string error = readString(attrs, kLoadErrorAttr);
+
+    (model ? mModelPath : mIrPath) = readString(attrs, kLoadCurrentAttr);
+    LoadStatus &status = mLoadStatus[model ? 0 : 1];
+    status.failed = ok == 0;
+    status.failedPath = ok ? std::string() : path;
+
+    // Only while an editor is open, as the original raises its message box
+    // from the editor's own completion handler; a GUI-less load reports
+    // through INamFileLoader's return value instead.
+    if (!ok && user && mView) {
+        if (model) {
+            mLoadError.title = "Failed to load model!";
+            mLoadError.text = "Failed to load NAM model. Message:\n\n" + error;
+        } else {
+            mLoadError.title = "Failed to load cab!";
+            mLoadError.text = "Failed to load cab file " + path + ":\n" + error;
+        }
+        mLoadError.pending = true;
+    }
+    if (mView)
+        mView->LoadStatusChanged();
+}
+
+bool NamController::loadFailed(bool model, std::string &path) const
+{
+    const LoadStatus &status = mLoadStatus[model ? 0 : 1];
+    if (!status.failed)
+        return false;
+    path = status.failedPath;
+    return true;
+}
+
+bool NamController::takeLoadError(std::string &title, std::string &text)
+{
+    if (!mLoadError.pending)
+        return false;
+    mLoadError.pending = false;
+    title = mLoadError.title;
+    text = mLoadError.text;
+    return true;
+}
+
+//------------------------------------------------------------------------
+// Ask the host to re-read getLatencySamples() when the figure the processor
+// will report has actually moved. The processor computes the same sum from
+// the same inputs: the latencies it sent, and Cab On, which it also receives
+// by message so the two agree before the host asks.
+void NamController::updateLatency(bool restart)
+{
+    const bool cabOn = getParamNormalized(kCabToggleId) > 0.5;
+    const int32 latency = mModelLatency + (cabOn ? mCabLatency : 0);
+    if (latency == mReportedLatency)
+        return;
+    mReportedLatency = latency;
+    if (restart && componentHandler)
+        componentHandler->restartComponent(Vst::kLatencyChanged);
 }
 
 //------------------------------------------------------------------------
@@ -244,6 +347,15 @@ void NamController::editorRemoved(Vst::EditorView *editor)
 tresult PLUGIN_API NamController::setParamNormalized(Vst::ParamID tag, Vst::ParamValue value)
 {
     tresult result = EditController::setParamNormalized(tag, value);
+    if (tag == kCabToggleId && result == kResultOk) {
+        IPtr<Vst::IMessage> message = owned(allocateMessage());
+        if (message) {
+            message->setMessageID(kMsgSetCabOn);
+            message->getAttributes()->setFloat(kCabOnAttr, value);
+            sendMessage(message);
+        }
+        updateLatency(true);
+    }
     if (tag == kSlimId && result == kResultOk) {
         // Hand the new size to the processor's message thread; the RT
         // parameter queue delivers the same value for state bookkeeping only.
@@ -279,13 +391,17 @@ tresult NamController::sendPath(const char *messageID, const char8 *path)
 //------------------------------------------------------------------------
 tresult PLUGIN_API NamController::setModelFile(const char8 *path)
 {
+    // A new attempt (or a clear) replaces whatever failure was showing. The
+    // processor's load result then settles the path and the status.
     mModelPath = path ? path : "";
+    mLoadStatus[0] = LoadStatus{};
     return sendPath(kMsgLoadModel, path);
 }
 
 tresult PLUGIN_API NamController::setIrFile(const char8 *path)
 {
     mIrPath = path ? path : "";
+    mLoadStatus[1] = LoadStatus{};
     return sendPath(kMsgLoadIr, path);
 }
 

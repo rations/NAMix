@@ -15,8 +15,9 @@
 //   * asks IPlugFrame for Linux::IRunLoop;
 //   * registers itself as a Linux::IEventHandler on the X connection's file
 //     descriptor, so the host calls onFDIsSet() when X events are readable;
-//   * registers itself as a Linux::ITimerHandler at ~30 Hz, which is what
-//     drives meter decay and repaints (the counterpart of a BMessageRunner);
+//   * registers itself as a Linux::ITimerHandler at 60 Hz -- the original
+//     plug-in's frame rate (PLUG_FPS) -- which is what drives meters,
+//     animations and repaints (the counterpart of a BMessageRunner);
 //   * unregisters both in removedFromParent() BEFORE tearing the window down.
 //
 // Painting is deliberately deferred: X events only ever set a dirty flag, and
@@ -35,6 +36,7 @@
 
 #include "public.sdk/source/vst/vsteditcontroller.h"
 #include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 
 #include <cairo/cairo.h>
 
@@ -44,7 +46,10 @@ namespace Steinberg
 {
 
 //------------------------------------------------------------------------
-class X11PlugView : public Vst::EditorView, public Linux::IEventHandler, public Linux::ITimerHandler
+class X11PlugView : public Vst::EditorView,
+                    public Linux::IEventHandler,
+                    public Linux::ITimerHandler,
+                    public IPlugViewContentScaleSupport
 {
 public:
     X11PlugView(Vst::EditController *controller, ViewRect *size = nullptr);
@@ -62,6 +67,14 @@ public:
     tresult PLUGIN_API attached(void *parent, FIDString type) SMTG_OVERRIDE;
     void attachedToParent() SMTG_OVERRIDE;
     void removedFromParent() SMTG_OVERRIDE;
+    // Resizes the window and its drawing surfaces to the host's answer, then
+    // tells the subclass through onResized().
+    tresult PLUGIN_API onSize(ViewRect *newSize) SMTG_OVERRIDE;
+
+    //---from IPlugViewContentScaleSupport---
+    // The host's HiDPI factor. The original plug-in takes it as its screen
+    // scale (IPlugVST3View::setContentScaleFactor -> SetScreenScale).
+    tresult PLUGIN_API setContentScaleFactor(ScaleFactor factor) SMTG_OVERRIDE;
 
     //---from Linux::IEventHandler----
     void PLUGIN_API onFDIsSet(Linux::FileDescriptor fd) SMTG_OVERRIDE;
@@ -74,6 +87,7 @@ public:
     DEFINE_INTERFACES
     DEF_INTERFACE(Linux::IEventHandler)
     DEF_INTERFACE(Linux::ITimerHandler)
+    DEF_INTERFACE(IPlugViewContentScaleSupport)
     END_DEFINE_INTERFACES(Vst::EditorView)
     REFCOUNT_METHODS(Vst::EditorView)
 
@@ -136,11 +150,45 @@ protected:
     // than one is open -- see the .cpp.
     void setKeyboardFocus(bool wanted);
 
-    // ~30 Hz, immediately before a repaint is considered. Animation (meter
-    // decay) belongs here.
+    // 60 Hz, immediately before a repaint is considered. Animation belongs
+    // here.
     virtual void onTick()
     {
     }
+
+    // The window now has this many pixels (after onSize). The drawing
+    // surfaces already match it.
+    virtual void onResized(int width, int height)
+    {
+        (void)width, (void)height;
+    }
+
+    // The host changed its content scale factor.
+    virtual void onContentScaleChanged(float scale)
+    {
+        (void)scale;
+    }
+
+    float contentScale() const
+    {
+        return mContentScale;
+    }
+
+    // Ask the host for a new size: IPlugFrame::resizeView, which answers
+    // through onSize(). False if there is no frame or the host refused.
+    bool requestResize(int width, int height);
+
+    // The pointer's shape over this window.
+    enum class PointerShape { Arrow, Hand, SizeNWSE, Hidden };
+    void setCursor(PointerShape shape);
+
+    // Lock the pointer in place while it is held down, as the original's
+    // knobs do (HideMouseCursor(true, true)): the pointer is put back where
+    // it was after every move, so a drag is never stopped by the edge of the
+    // screen, and onMouseMove() reports a VIRTUAL position that moves by the
+    // pointer's motion. Unlocking puts the pointer back where the lock began.
+    // Pair it with PointerShape::Hidden, as the original does.
+    void lockPointer(bool lock);
 
     // Request a repaint on the next tick. Cheap; call it freely.
     void invalidate()
@@ -168,6 +216,8 @@ public:
 
 private:
     bool openWindow(::Window parent);
+    bool resizeSurfaces(int width, int height);
+    void handleMotion(int x, int y, unsigned int state);
     void closeWindow();
     void drainEvents();
     void redraw();
@@ -212,6 +262,19 @@ private:
     bool mKeyFocus = false;
     ::Window mPrevFocus = None;
     int mPrevRevert = RevertToParent;
+
+    float mContentScale = 1.0f;
+
+    // Cursors, created on first use and freed with the window.
+    ::Cursor mCursorHand = None, mCursorSize = None, mCursorHidden = None;
+    PointerShape mPointerShape = PointerShape::Arrow;
+
+    // Pointer lock: where it began (the pointer is returned there), the last
+    // real position seen, and the virtual position reported instead.
+    bool mPointerLocked = false;
+    int mLockAnchorX = 0, mLockAnchorY = 0;
+    int mLockLastX = 0, mLockLastY = 0;
+    int mLockVirtualX = 0, mLockVirtualY = 0;
 
     bool mTrace = false;
     unsigned long mTickCount = 0;
