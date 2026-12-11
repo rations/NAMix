@@ -14,7 +14,7 @@
 cmake_minimum_required(VERSION 3.25.0)
 
 project(smtg-namix
-    VERSION 0.9.0
+    VERSION 0.10.0
     DESCRIPTION "NAMix neural amp modeler VST3 for Linux"
 )
 
@@ -145,7 +145,6 @@ target_compile_options(NamDsp PRIVATE -ffast-math -fPIC -Wno-unused-parameter)
 smtg_add_vst3plugin(NAMix
     src/inamfileloader.h
     src/namids.h
-    src/namgeometry.h
     src/version.h
     src/resamplingnam.h
     src/namprocessor.h
@@ -199,6 +198,15 @@ smtg_target_add_plugin_resources(NAMix
     OUTPUT_SUBDIRECTORY fonts
 )
 
+# The About page's "Third party notices" link opens ThirdPartyNotices.txt from
+# the resource directory, as upstream's ThirdPartyNoticesControl does (its
+# kNoticesFileName). The text is NOTICE; the SDK's resource copy keeps a file's
+# own name, so it is copied under the expected name first. configure_file
+# re-runs whenever NOTICE changes.
+set(NAMIX_NOTICES "${CMAKE_CURRENT_BINARY_DIR}/ThirdPartyNotices.txt")
+configure_file("${NAMIX_ROOT}/NOTICE" "${NAMIX_NOTICES}" COPYONLY)
+smtg_target_add_plugin_resources(NAMix RESOURCES "${NAMIX_NOTICES}")
+
 target_compile_features(NAMix PUBLIC cxx_std_17)
 target_compile_options(NAMix PRIVATE -ffast-math -Wall)
 
@@ -213,12 +221,20 @@ target_link_libraries(NAMix
 )
 
 # ---------------------------------------------------------------------------
-# panelrender — offline render of the editor to a PNG. No X11, no host, no
-# VST3 objects: the graphics stack's test rig, and the reference shot used to
-# compare the panel against the original plug-in.
+# panelrender — offline render of the editor to a PNG. It draws the real
+# NamEditorView into an image surface: no X server, no host, no window. The
+# reference shot used to compare the panel against the original plug-in.
 # ---------------------------------------------------------------------------
-add_executable(panelrender ${NAMIX_ROOT}/tools/panelrender.cpp)
-target_link_libraries(panelrender PRIVATE NamGfx sdk)
+add_executable(panelrender
+    ${NAMIX_ROOT}/tools/panelrender.cpp
+    ${NAMIX_ROOT}/src/namcontroller.cpp
+    ${NAMIX_ROOT}/src/namview.cpp
+    ${NAMIX_ROOT}/src/filebrowser.cpp
+    ${NAMIX_ROOT}/src/platform/x11plugview.cpp
+)
+target_include_directories(panelrender PRIVATE ${NAMIX_ROOT}/src)
+target_link_libraries(panelrender PRIVATE sdk NamGfx PkgConfig::CAIROX11)
+target_compile_features(panelrender PRIVATE cxx_std_17)
 target_compile_options(panelrender PRIVATE -Wall)
 
 # ---------------------------------------------------------------------------
@@ -349,6 +365,14 @@ if(NAMIX_LV2_FOUND)
             VISIBILITY_INLINES_HIDDEN ON
         )
         target_link_options(${_lv2_target} PRIVATE -Wl,--exclude-libs,ALL)
+        # Hidden visibility does not reach the standard library: libstdc++
+        # declares namespace std with default visibility, so a function-local
+        # static in one of its inline templates is still exported -- and GCC 12
+        # marks such statics STB_GNU_UNIQUE (std::to_string's digit table,
+        # __to_chars_10_impl<unsigned>::__digits, is one). -fno-gnu-unique is
+        # GCC's switch for exactly this; Clang never emits the binding and has
+        # no such flag.
+        target_compile_options(${_lv2_target} PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>)
     endforeach()
 
     # --- the bundle --------------------------------------------------------
@@ -366,6 +390,12 @@ if(NAMIX_LV2_FOUND)
             COMMENT "lv2 bundle: ${_res}")
         list(APPEND NAMIX_LV2_STAMPS "${_out}")
     endforeach()
+    add_custom_command(OUTPUT "${NAMIX_LV2_BUNDLE}/ThirdPartyNotices.txt"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${NAMIX_NOTICES}" "${NAMIX_LV2_BUNDLE}/ThirdPartyNotices.txt"
+        DEPENDS "${NAMIX_NOTICES}"
+        COMMENT "lv2 bundle: ThirdPartyNotices.txt")
+    list(APPEND NAMIX_LV2_STAMPS "${NAMIX_LV2_BUNDLE}/ThirdPartyNotices.txt")
 
     add_custom_command(
         OUTPUT "${NAMIX_LV2_BUNDLE}/manifest.ttl" "${NAMIX_LV2_BUNDLE}/NAMix.ttl"

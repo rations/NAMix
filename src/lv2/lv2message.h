@@ -146,7 +146,7 @@ private:
 //------------------------------------------------------------------------
 // The IMessage the two halves are handed when they call allocateMessage(). Refcounted like any
 // VST3 object, because the sender releases it and the SDK's ComponentBase helpers assume it can.
-class Message : public Steinberg::Vst::IMessage
+class Message final : public Steinberg::Vst::IMessage
 {
 public:
     // FUNKNOWN_CTOR and not `= default`: DECLARE_FUNKNOWN_METHODS declares the reference count and

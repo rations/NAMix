@@ -1,11 +1,9 @@
-# Master geometry and palette for the NAMix editor art. Sourced by
-# import_assets.sh; the same numbers are mirrored as constants in
-# src/namgeometry.h (keep the two in sync). All values are FINAL (1x) pixels —
-# the canvas is drawn 1:1.
+# Canvas size, art source and palette for the NAMix editor art. Sourced by
+# import_assets.sh. Values are layout (1x) pixels; the art is imported at 1x,
+# @2x and @3x as the original ships it.
 #
-# Layout mirrors the original Neural Amp Modeler amp-head panel (600x400):
-# a row of six knobs under the title, two toggle switches, a model row and an
-# IR row near the bottom, and input/output level meters on the outer edges.
+# The editor's own layout is computed in src/namview.cpp with the original
+# plug-in's IRECT arithmetic (src/gfx/irect.h), not from constants here.
 # The raster layers are the plugin's own MIT-licensed art; the ten icons ship
 # as the original SVGs and are rasterised at runtime. Knob pointers/arcs, meter
 # fills and switch handles are drawn in code, exactly as the original does.

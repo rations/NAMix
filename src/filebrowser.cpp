@@ -1,9 +1,9 @@
 // FileBrowser implementation. See filebrowser.h.
 
 #include "filebrowser.h"
-#include "namgeometry.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -17,10 +17,18 @@ namespace fs = std::filesystem;
 namespace
 {
 
+// The editor's 600x400 panel (the original's PLUG_WIDTH x PLUG_HEIGHT, config.h).
+constexpr float kWinW = 600.0f, kWinH = 400.0f;
+
+// Palette, 0xRRGGBB, from the original's Colors.h.
+constexpr uint32_t kTextColor = 0xF2F2F2; // PluginColors::NAM_THEMEFONTCOLOR
+constexpr uint32_t kAzure = 0x5085E8;     // PluginColors::NAM_THEMECOLOR
+constexpr uint32_t kDimColor = 0xA2B2BF;  // PluginColors::NAM_3
+
 // Full-window overlay, inset from the panel edges.
 constexpr float kPanelX = 40.0f, kPanelY = 34.0f;
-constexpr float kPanelW = geo::kWinW - 2 * kPanelX;
-constexpr float kPanelH = geo::kWinH - 2 * kPanelY;
+constexpr float kPanelW = kWinW - 2 * kPanelX;
+constexpr float kPanelH = kWinH - 2 * kPanelY;
 constexpr float kHeaderH = 52.0f;
 constexpr float kFooterH = 10.0f;
 constexpr float kRowH = 24.0f;
@@ -154,18 +162,18 @@ void FileBrowser::draw(Canvas &c)
     // --- header: title, current directory, close ---
     c.setFont(Font::Title);
     c.setFontSize(14);
-    c.setColor(geo::kTextColor);
+    c.setColor(kTextColor);
     c.drawString(mTitle.c_str(), kPanelX + kRowIndent, kPanelY + 26.0f);
     c.setFont(Font::Body);
 
     c.setFontSize(11);
-    c.setColor(geo::kDimColor);
+    c.setColor(kDimColor);
     {
         const std::string dir = c.clipToWidth(mDir, kPanelW - 2 * kRowIndent - 30.0f);
         c.drawString(dir.c_str(), kPanelX + kRowIndent, kPanelY + 44.0f);
     }
 
-    c.setColor(geo::kDimColor);
+    c.setColor(kDimColor);
     c.setPenSize(2.0f);
     c.strokeLine(kCloseBox.left(), kCloseBox.top(), kCloseBox.right(), kCloseBox.bottom());
     c.strokeLine(kCloseBox.left(), kCloseBox.bottom(), kCloseBox.right(), kCloseBox.top());
@@ -188,13 +196,13 @@ void FileBrowser::draw(Canvas &c)
             c.setColor(0x191620);
         c.fillRect(Rect(kPanelX + 1.0f, y, kPanelW - 2.0f, kRowH));
 
-        c.setColor(e.isDir ? geo::kAzure : geo::kTextColor);
+        c.setColor(e.isDir ? kAzure : kTextColor);
         const std::string label = e.isDir ? (e.name + "/") : e.name;
         c.drawString(c.clipToWidth(label, kPanelW - 2 * kRowIndent).c_str(), kPanelX + kRowIndent,
                      y + kRowH - 7.0f);
     }
     if (mEntries.empty()) {
-        c.setColor(geo::kDimColor);
+        c.setColor(kDimColor);
         // "wav nam" -> "No .wav or .nam files here"
         std::string kinds;
         size_t pos = 0;
@@ -220,7 +228,7 @@ void FileBrowser::draw(Canvas &c)
         const float pos = maxScroll > 0 ? static_cast<float>(mScroll) / maxScroll : 0.0f;
         c.setColor(0x2E2B34);
         c.fillRect(Rect(trackX, kListTop, 3.0f, kListH));
-        c.setColor(geo::kAzure);
+        c.setColor(kAzure);
         c.fillRect(Rect(trackX, kListTop + pos * (kListH - thumbH), 3.0f, thumbH));
     }
 }

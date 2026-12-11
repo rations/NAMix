@@ -47,6 +47,14 @@ public:
         mXCallback = std::move(cb);
     }
 
+    // The top-level window the editor is embedded in, and the view in it:
+    // resizeView resizes that window, and only for that view.
+    void setEditorWindow(::Window window, Steinberg::IPlugView *view);
+
+    // WM_NORMAL_HINTS pinning the window to one size (the editor is resized
+    // only by its own request, never by dragging the window frame).
+    static void setFixedSize(::Display *display, ::Window window, int width, int height);
+
     void run();
     void stop()
     {
@@ -98,6 +106,9 @@ private:
     int fireDueTimersAndGetTimeout();
 
     ::Display *mDisplay = nullptr;
+    ::Window mWindow = 0;
+    Steinberg::IPlugView *mView = nullptr;
+    bool mInResize = false;
     XEventCallback mXCallback;
     std::vector<EventEntry> mEventHandlers;
     std::vector<TimerEntry> mTimers;

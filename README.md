@@ -183,8 +183,9 @@ the export surface, the port table read back through lilv, the
 bash scripts/lv2-gate.sh --model ~/path/to/some-capture.nam
 ```
 
-To render the editor panel to a PNG without a host or an X server — useful for
-checking the layout after changing `src/namgeometry.h`:
+To render the editor panel to a PNG without a host or an X server — the real
+editor, drawn offscreen, for setting beside the original plug-in's panel (an
+optional third argument renders at a scale, e.g. `2` for the @2x art):
 
 ```bash
 ./build/panelrender /tmp/panel.png resources

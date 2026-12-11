@@ -401,19 +401,33 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    // The view is created before the window so the window can open at the
+    // view's size: the editor starts at the scale its corner resizer last
+    // left it at, so the size is the view's to say. createView() is harmless
+    // without a window; resources load only on attach.
+    IPtr<IPlugView> view = owned(controller->createView(Vst::ViewType::kEditor));
+    if (view && view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) != kResultTrue) {
+        fprintf(stderr, "namix-standalone: the plug-in has no X11 editor\n");
+        view = nullptr;
+    }
+    int winW = kWinW, winH = kWinH;
+    ViewRect viewSize;
+    if (view && view->getSize(&viewSize) == kResultTrue && viewSize.getWidth() > 0 &&
+        viewSize.getHeight() > 0) {
+        winW = viewSize.getWidth();
+        winH = viewSize.getHeight();
+    }
+
     const int screen = DefaultScreen(display);
-    ::Window window =
-        XCreateSimpleWindow(display, RootWindow(display, screen), 0, 0, kWinW, kWinH, 0,
-                            BlackPixel(display, screen), BlackPixel(display, screen));
+    ::Window window = XCreateSimpleWindow(
+        display, RootWindow(display, screen), 0, 0, static_cast<unsigned>(winW),
+        static_cast<unsigned>(winH), 0, BlackPixel(display, screen), BlackPixel(display, screen));
     XStoreName(display, window, "NAMix");
     XSelectInput(display, window, StructureNotifyMask | SubstructureNotifyMask);
 
-    // Fixed size: the editor does not resize, so tell the window manager.
-    XSizeHints hints = {};
-    hints.flags = PMinSize | PMaxSize;
-    hints.min_width = hints.max_width = kWinW;
-    hints.min_height = hints.max_height = kWinH;
-    XSetWMNormalHints(display, window, &hints);
+    // The window frame cannot be dragged to a new size; the editor resizes
+    // itself (corner resizer) through IPlugFrame::resizeView.
+    NAMix::RunLoop::setFixedSize(display, window, winW, winH);
 
     Atom wmDelete = XInternAtom(display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(display, window, &wmDelete, 1);
@@ -425,17 +439,16 @@ int main(int argc, char **argv)
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
-    IPtr<IPlugView> view = owned(controller->createView(Vst::ViewType::kEditor));
-    if (view && view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultTrue) {
+    if (view) {
+        runLoop.setEditorWindow(window, view);
         view->setFrame(&runLoop);
         if (view->attached(reinterpret_cast<void *>(static_cast<uintptr_t>(window)),
                            kPlatformTypeX11EmbedWindowID) != kResultTrue) {
             fprintf(stderr, "namix-standalone: the editor refused to attach\n");
+            view->setFrame(nullptr);
+            runLoop.setEditorWindow(window, nullptr);
             view = nullptr;
         }
-    } else {
-        fprintf(stderr, "namix-standalone: the plug-in has no X11 editor\n");
-        view = nullptr;
     }
 
     MeterPump meters(jack, controller);
@@ -458,6 +471,8 @@ int main(int argc, char **argv)
     runLoop.unregisterTimer(&meters);
     if (view) {
         view->removed();
+        view->setFrame(nullptr);
+        runLoop.setEditorWindow(window, nullptr);
         view = nullptr;
     }
     jack.close();

@@ -225,8 +225,7 @@ bool sendMessage(Rig &rig, const MessageUris &uris, LV2_Atom_Forge &forge, const
     Message message;
     message.setMessageID(id);
     if (pathAttr)
-        message.attributes().setBinary(pathAttr, path.data(),
-                                       static_cast<uint32>(path.size()));
+        message.attributes().setBinary(pathAttr, path.data(), static_cast<uint32>(path.size()));
 
     std::vector<std::uint8_t> scratch(32 * 1024);
     lv2_atom_forge_set_buffer(&forge, scratch.data(), static_cast<std::uint32_t>(scratch.size()));
@@ -236,14 +235,14 @@ bool sendMessage(Rig &rig, const MessageUris &uris, LV2_Atom_Forge &forge, const
     const std::uint32_t total = lv2_atom_total_size(atom);
 
     auto *sequence = reinterpret_cast<LV2_Atom_Sequence *>(rig.atomIn);
-    auto *event = reinterpret_cast<LV2_Atom_Event *>(
-        reinterpret_cast<std::uint8_t *>(sequence) + lv2_atom_total_size(&sequence->atom));
+    auto *event = reinterpret_cast<LV2_Atom_Event *>(reinterpret_cast<std::uint8_t *>(sequence) +
+                                                     lv2_atom_total_size(&sequence->atom));
     if (lv2_atom_total_size(&sequence->atom) + sizeof(LV2_Atom_Event) + total > kAtomCapacity)
         return false;
     event->time.frames = 0;
     std::memcpy(&event->body, atom, total);
-    sequence->atom.size += static_cast<std::uint32_t>(lv2_atom_pad_size(
-        static_cast<std::uint32_t>(sizeof(LV2_Atom_Event)) + total));
+    sequence->atom.size += static_cast<std::uint32_t>(
+        lv2_atom_pad_size(static_cast<std::uint32_t>(sizeof(LV2_Atom_Event)) + total));
     return true;
 }
 
@@ -270,8 +269,7 @@ bool pumpFor(Rig &rig, const MessageUris &uris, LV2_Atom_Forge &forge, LV2_URID 
             const LV2_Atom *atom = &ev->body;
             if (!lv2_atom_forge_is_object_type(&forge, atom->type))
                 continue;
-            Message *message =
-                parseMessage(reinterpret_cast<const LV2_Atom_Object *>(atom), uris);
+            Message *message = parseMessage(reinterpret_cast<const LV2_Atom_Object *>(atom), uris);
             if (!message)
                 continue;
             if (caughtIds) {
@@ -371,8 +369,10 @@ int main(int argc, char **argv)
     LilvNode *microPred = lilv_new_uri(world, LV2_CORE__microVersion);
     LilvNodes *minors = lilv_plugin_get_value(plugin, minorPred);
     LilvNodes *micros = lilv_plugin_get_value(plugin, microPred);
-    const int minor = minors && lilv_nodes_size(minors) ? lilv_node_as_int(lilv_nodes_get_first(minors)) : -1;
-    const int micro = micros && lilv_nodes_size(micros) ? lilv_node_as_int(lilv_nodes_get_first(micros)) : -1;
+    const int minor =
+        minors && lilv_nodes_size(minors) ? lilv_node_as_int(lilv_nodes_get_first(minors)) : -1;
+    const int micro =
+        micros && lilv_nodes_size(micros) ? lilv_node_as_int(lilv_nodes_get_first(micros)) : -1;
     check(minor == kLv2MinorVersion && micro == kLv2MicroVersion,
           "lv2:minorVersion %d, lv2:microVersion %d (the code says %d, %d)", minor, micro,
           kLv2MinorVersion, kLv2MicroVersion);
@@ -400,8 +400,8 @@ int main(int argc, char **argv)
               lilv_port_is_a(plugin, portAt(kPortAudioOutL), clsOutput) &&
               lilv_port_is_a(plugin, portAt(kPortAudioOutR), clsAudio) &&
               lilv_port_is_a(plugin, portAt(kPortAudioOutR), clsOutput),
-          "ports %u and %u are the stereo audio output",
-          static_cast<unsigned>(kPortAudioOutL), static_cast<unsigned>(kPortAudioOutR));
+          "ports %u and %u are the stereo audio output", static_cast<unsigned>(kPortAudioOutL),
+          static_cast<unsigned>(kPortAudioOutR));
     check(lilv_port_is_a(plugin, portAt(kPortAtomIn), clsAtom) &&
               lilv_port_is_a(plugin, portAt(kPortAtomIn), clsInput),
           "port %u is the atom input", static_cast<unsigned>(kPortAtomIn));
@@ -517,10 +517,8 @@ int main(int argc, char **argv)
         }
         for (int i = 0; i < kFeedbackCount; ++i) {
             const int index = static_cast<int>(kPortFeedbackFirst) + i;
-            const bool has =
-                std::find(notified.begin(), notified.end(), index) != notified.end();
-            check(has, "port %d has a ui:portNotification (without it its readout is dead)",
-                  index);
+            const bool has = std::find(notified.begin(), notified.end(), index) != notified.end();
+            check(has, "port %d has a ui:portNotification (without it its readout is dead)", index);
         }
         const bool notifyPort = std::find(notified.begin(), notified.end(),
                                           static_cast<int>(kPortAtomOut)) != notified.end();
@@ -570,7 +568,8 @@ int main(int argc, char **argv)
     rig.resetAtomOut(sequenceType);
 
     for (std::uint32_t i = 0; i < kFrames; ++i)
-        rig.in[i] = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+        rig.in[i] =
+            0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
 
     lilv_instance_activate(rig.instance);
     for (int blk = 0; blk < 8; ++blk) {
@@ -592,15 +591,18 @@ int main(int argc, char **argv)
         rig.resetAtomOut(sequenceType);
         lilv_instance_run(rig.instance, kFrames);
     }
-    float worst = 0.0f;
+    // The original's bypass (iPlug2 IPlugProcessor::PassThroughBuffers -> ProcessBlock) copies
+    // each input channel to the output of the same index and zeroes every output that has no
+    // input. The input here is mono, so the left output is the input and the right is silent.
+    float worstL = 0.0f, worstR = 0.0f;
     for (std::uint32_t i = 0; i < kFrames; ++i) {
-        worst = std::max(worst, std::fabs(rig.outL[i] - rig.in[i]));
-        worst = std::max(worst, std::fabs(rig.outR[i] - rig.in[i]));
+        worstL = std::max(worstL, std::fabs(rig.outL[i] - rig.in[i]));
+        worstR = std::max(worstR, std::fabs(rig.outR[i]));
     }
-    check(worst < 1e-6f,
-          "bypass passes the input through both channels (max |out-in| = %g), so a control port "
-          "reaches the processor",
-          static_cast<double>(worst));
+    check(worstL < 1e-6f && worstR < 1e-6f,
+          "bypass passes the mono input to the left output and leaves the right silent, as the "
+          "original does (max |L-in| = %g, max |R| = %g), so a control port reaches the processor",
+          static_cast<double>(worstL), static_cast<double>(worstR));
     rig.control[0] = 0.0f;
 
     //--------------------------------------------------------------------
@@ -733,8 +735,8 @@ int main(int argc, char **argv)
             lilv_instance_run(rig.instance, kFrames);
         }
         const LV2_Feature *saveFeatures[] = {&featMap, &featUnmap, nullptr};
-        const LV2_State_Status saved = stateIface->save(
-            lilv_instance_get_handle(rig.instance), stateStore, nullptr, 0, saveFeatures);
+        const LV2_State_Status saved = stateIface->save(lilv_instance_get_handle(rig.instance),
+                                                        stateStore, nullptr, 0, saveFeatures);
         check(saved == LV2_STATE_SUCCESS, "save() succeeded");
         const LV2_URID blobKey = mapUri(nullptr, kStateBlobUri);
         check(gState.count(blobKey) && !gState[blobKey].bytes.empty(),
@@ -742,8 +744,8 @@ int main(int argc, char **argv)
               gState.count(blobKey) ? gState[blobKey].bytes.size() : 0u);
         if (!modelPath.empty()) {
             const LV2_URID rawKey =
-                mapUri(nullptr, (std::string(kStatePathRawPrefix) + kPathSlotName[kPathSlotModel])
-                                    .c_str());
+                mapUri(nullptr,
+                       (std::string(kStatePathRawPrefix) + kPathSlotName[kPathSlotModel]).c_str());
             check(gState.count(rawKey) > 0,
                   "the model's raw path is stored, which is what restore() compares against the "
                   "abstract one to tell a moved session from an ordinary reopen");
@@ -760,9 +762,8 @@ int main(int argc, char **argv)
             connectAll(second);
             second.resetAtomIn(sequenceType);
             second.resetAtomOut(sequenceType);
-            const LV2_State_Status restored =
-                stateIface->restore(lilv_instance_get_handle(second.instance), stateRetrieve,
-                                    nullptr, 0, saveFeatures);
+            const LV2_State_Status restored = stateIface->restore(
+                lilv_instance_get_handle(second.instance), stateRetrieve, nullptr, 0, saveFeatures);
             check(restored == LV2_STATE_SUCCESS, "restore() succeeded on a fresh instance");
 
             lilv_instance_activate(second.instance);

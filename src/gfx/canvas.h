@@ -11,8 +11,8 @@
 //
 //   * Rect is {x, y, w, h} with EXCLUSIVE edges — a Rect{10, 75, 30, 200}
 //     covers x in [10, 40) and y in [75, 275), i.e. exactly 30x200 pixels.
-//     This matches the original plug-in's IRECT semantics and the constants in
-//     namgeometry.h. (Be's BRect is inclusive on both edges, so a rect built
+//     This matches the original plug-in's IRECT semantics (see gfx/irect.h).
+//     (Be's BRect is inclusive on both edges, so a rect built
 //     as BRect(x, y, x+w, y+h) there is one pixel wider and taller than the
 //     geometry says. Use Rect::fromLTRB() when porting such a construction so
 //     the extra pixel does not silently come along.)
@@ -21,7 +21,7 @@
 //     clockwise. strokeArc() converts to Cairo's radians-clockwise-from-east
 //     internally.
 //
-// Colours are 0xRRGGBB (as in namgeometry.h) plus an optional 0..255 alpha.
+// Colours are 0xRRGGBB plus an optional 0..255 alpha.
 
 #pragma once
 

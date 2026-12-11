@@ -95,6 +95,9 @@ constexpr float kTitleShadowOffset = 2.0f;
 // its left-aligned copy.
 const TextStyle kHelpCentre = makeText(14.0f, kHelpText, Align::Center, VAlign::Middle);
 const TextStyle kHelpLeft = makeText(14.0f, kHelpText, Align::Near, VAlign::Middle);
+// NAMix's About rows: its own text is longer than the original's, so it is set
+// at 0.9.0's 11 px to fit the original's box width.
+const TextStyle kAboutText = makeText(11.0f, kHelpText, Align::Near, VAlign::Middle);
 
 //--- geometry constants from the original ---
 constexpr float kKnobHeight = 120.0f;  // NAM_KNOB_HEIGHT
@@ -143,8 +146,6 @@ constexpr const char *kNotSupported = " [Not supported by model]";
 
 constexpr const char *kGetUrl = "https://www.neuralampmodeler.com/users#comp-marb84o5";
 constexpr const char *kNamUrl = "https://www.neuralampmodeler.com";
-constexpr const char *kDevUrl =
-    "https://github.com/sdatkinson/NeuralAmpModelerPlugin/graphs/contributors";
 constexpr const char *kInputLevelTooltip =
     "The analog level, in dBu RMS, that corresponds to digital level of 0 dBFS peak in the "
     "host as its signal enters this plugin.";
@@ -514,9 +515,12 @@ void NamEditorView::computeLayout()
     L.modelInfo = bottomArea.fromLeft(halfWidth).fromTop(4.0f * lineHeight);
     for (int i = 0; i < 2; ++i)
         L.modelInfoRows[i] = L.modelInfo.subRectVertical(4, i);
-    L.about = bottomArea.fromRight(halfWidth).fromTop(5.0f * lineHeight);
-    for (int i = 0; i < 5; ++i)
-        L.aboutRows[i] = L.about.subRectVertical(5, i);
+    // The original's About box holds its own five rows at lineHeight. NAMix
+    // shows its own text there instead, six rows, so they share the whole
+    // bottom area (6 x 13 = 78) at kAboutText's smaller size.
+    L.about = bottomArea.fromRight(halfWidth).fromTop(kAboutRows * kAboutLineHeight);
+    for (int i = 0; i < kAboutRows; ++i)
+        L.aboutRows[i] = L.about.subRectVertical(kAboutRows, i);
     L.settingsClose = cornerButtonArea(b);
 
     // The Slim overlay's knob, centred in the panel.
@@ -556,8 +560,10 @@ void NamEditorView::drawPanel(cairo_t *cr, float scale)
         c.drawBitmap(lines,
                      b.centredInside(static_cast<float>(lines.w), static_cast<float>(lines.h)));
 
-    // IVLabelControl(titleArea, "NEURAL AMP MODELER", titleStyle).
-    const char *title = "NEURAL AMP MODELER";
+    // IVLabelControl(titleArea, ..., titleStyle). The original's place and
+    // style, with this port's own name: it is NAMix, not the original's
+    // product name, at the original author's request.
+    const char *title = "NAMix";
     c.drawText(kTitleText.withColor(kSH), title,
                L.title.translated(kTitleShadowOffset, kTitleShadowOffset));
     c.drawText(kTitleText, title, L.title);
@@ -838,14 +844,17 @@ void NamEditorView::drawSettings(Canvas &c)
     }
 
     // AboutControl.
-    drawUrl(c, kCtlAboutNam, L.aboutRows[0], "NEURAL AMP MODELER");
-    c.drawText(kHelpLeft, "By Steven Atkinson", L.aboutRows[1]);
+    // NAMix's About text (not the original's, whose name this port does not
+    // use), then the original's version line and third party notices link.
+    c.drawText(kAboutText, "NAMix \u2014 Neural Amp Modeler for Linux", aboutRow(kCtlAboutName));
+    c.drawText(kAboutText, "\u00a9 2026 rations \u00b7 MIT License", aboutRow(kCtlAboutCopyright));
+    c.drawText(kAboutText, "Based on NeuralAmpModelerPlugin by Steven Atkinson",
+               aboutRow(kCtlAboutBasedOn));
+    drawUrl(c, kCtlAboutUrl, aboutRow(kCtlAboutUrl), "www.neuralampmodeler.com");
     const std::string version = std::string("Version ") + VERSION_STR + " " + kArch + " " +
                                 (mController ? mController->apiName() : "VST3");
-    c.drawText(kHelpLeft, version.c_str(), L.aboutRows[2]);
-    drawUrl(c, kCtlAboutDev, L.aboutRows[3],
-            "Plug-in development: Steve Atkinson, Oli Larkin, ... ");
-    drawUrl(c, kCtlAboutNotices, L.aboutRows[4], "Third party notices");
+    c.drawText(kAboutText, version.c_str(), aboutRow(kCtlAboutVersion));
+    drawUrl(c, kCtlAboutNotices, aboutRow(kCtlAboutNotices), "Third party notices");
 
     drawSquareButton(c, kCtlSettingsClose, L.settingsClose, "Cross", 1.0f);
 }
@@ -854,9 +863,9 @@ void NamEditorView::drawSettings(Canvas &c)
 // underlined below its text's line.
 void NamEditorView::drawUrl(Canvas &c, int ctl, const IRect &r, const char *str)
 {
-    const int i = ctl == kCtlAboutNam ? 0 : (ctl == kCtlAboutDev ? 1 : 2);
+    const int i = ctl == kCtlAboutUrl ? 0 : 1;
     const Color col = mHover == ctl ? kHelpTextMO : (mUrlClicked[i] ? kHelpTextClicked : kHelpText);
-    const TextStyle t = kHelpLeft.withColor(col);
+    const TextStyle t = kAboutText.withColor(col);
     const IRect m = c.measureText(t, str);
     const float y = r.MH() + m.B;
     c.drawLine(col, r.L, y, r.L + m.W(), y, 1.0f);
@@ -1067,12 +1076,13 @@ int NamEditorView::hitTest(float x, float y, int *sub) const
             case kCtlSettingsClose:
                 hit = L.settingsClose.contains(x, y);
                 break;
-            case kCtlAboutNotices:
-            case kCtlAboutDev:
+            case kCtlAboutName:
+            case kCtlAboutCopyright:
+            case kCtlAboutBasedOn:
+            case kCtlAboutUrl:
             case kCtlAboutVersion:
-            case kCtlAboutBy:
-            case kCtlAboutNam:
-                hit = L.aboutRows[ctl - kCtlAboutNam].contains(x, y);
+            case kCtlAboutNotices:
+                hit = aboutRow(ctl).contains(x, y);
                 break;
             case kCtlAbout:
                 hit = L.about.contains(x, y);
@@ -1166,7 +1176,7 @@ void NamEditorView::updateCursor()
         setCursor(PointerShape::Hidden);
     else if (mResizing || mHover == kCtlResizer)
         setCursor(PointerShape::SizeNWSE);
-    else if (mHover == kCtlAboutNam || mHover == kCtlAboutDev || mHover == kCtlAboutNotices)
+    else if (mHover == kCtlAboutUrl || mHover == kCtlAboutNotices)
         setCursor(PointerShape::Hand);
     else
         setCursor(PointerShape::Arrow);
@@ -1459,17 +1469,13 @@ void NamEditorView::clickControl(int ctl, int sub, float x, float y, bool double
                 mSplashY = y;
             }
             break;
-        case kCtlAboutNam:
+        case kCtlAboutUrl:
             openUrl(kNamUrl);
             mUrlClicked[0] = true;
             break;
-        case kCtlAboutDev:
-            openUrl(kDevUrl);
-            mUrlClicked[1] = true;
-            break;
         case kCtlAboutNotices:
             openNotices();
-            mUrlClicked[2] = true;
+            mUrlClicked[1] = true;
             break;
         case kCtlSlimBackdrop:
             showSlim(false);

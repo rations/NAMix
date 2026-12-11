@@ -128,10 +128,13 @@ private:
         kCtlOutputMode,
         kCtlModelInfo,
         kCtlAbout,
-        kCtlAboutNam,
-        kCtlAboutBy,
+        // NAMix's own About text, in the original's About box: one control
+        // per row, top to bottom.
+        kCtlAboutName,
+        kCtlAboutCopyright,
+        kCtlAboutBasedOn,
+        kCtlAboutUrl,
         kCtlAboutVersion,
-        kCtlAboutDev,
         kCtlAboutNotices,
         kCtlSettingsClose,
         // The Slim overlay.
@@ -157,6 +160,11 @@ private:
     struct BrowserRects {
         IRect area, load, prev, next, name, clearOrGet;
     };
+    // The About box's rows: one per About control, kCtlAboutName first.
+    static constexpr int kAboutRows = 6;
+    static constexpr float kAboutLineHeight = 13.0f;
+    static_assert(kCtlAboutNotices - kCtlAboutName + 1 == kAboutRows,
+                  "one About row per About control");
     struct Layout {
         IRect title, modelIcon, slimIcon, cabSwitch;
         BrowserRects model, cab;
@@ -164,9 +172,13 @@ private:
         KnobRects knobs[6], slim;
         IRect inMeter, outMeter, gear;
         IRect settingsTitle, inputLevel, outputMode, outputModeLabel, outputButtons[3];
-        IRect modelInfo, modelInfoRows[2], about, aboutRows[5], settingsClose;
+        IRect modelInfo, modelInfoRows[2], about, aboutRows[kAboutRows], settingsClose;
     };
     void computeLayout();
+    const IRect &aboutRow(int ctl) const
+    {
+        return mLayout.aboutRows[ctl - kCtlAboutName];
+    }
     KnobRects knobRects(const IRect &r, const char *label, const std::string &value) const;
     SwitchRects switchRects(const IRect &r, const char *label) const;
     static BrowserRects browserRects(const IRect &area);
@@ -334,7 +346,8 @@ private:
     bool mSettingsOpen = false;
     bool mSlimOpen = false;
     // IURLControl::mClicked: a link once followed keeps its "clicked" colour.
-    bool mUrlClicked[3] = {};
+    // One per About link: the web site and the third party notices.
+    bool mUrlClicked[2] = {};
 
     // What the last model loaded while this editor was open said it supports.
     // The original sets these from the model as it loads, and a cleared slot
