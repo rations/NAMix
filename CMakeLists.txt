@@ -220,6 +220,22 @@ target_link_libraries(NAMix
         -Wl,--whole-archive NamDsp -Wl,--no-whole-archive
 )
 
+# Only the module's entry points are public: GetPluginFactory, ModuleEntry and
+# ModuleExit, which the SDK marks SMTG_EXPORT_SYMBOL (visibility "default").
+# The SDK's own smtg_setup_symbol_visibility() sets hidden-by-default, but only
+# inside its subdirectory, so it never reaches this target. Without this the
+# module exported its whole implementation -- the NAM model registry, Eigen,
+# nlohmann::json -- and another plug-in in the same host carrying the same
+# code could be bound to ours, or ours to it, through STB_GNU_UNIQUE. These are
+# the settings the LV2 binaries below use, for the same reason; see there for
+# -fno-gnu-unique.
+set_target_properties(NAMix PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+target_link_options(NAMix PRIVATE -Wl,--exclude-libs,ALL)
+target_compile_options(NAMix PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>)
+
 # ---------------------------------------------------------------------------
 # panelrender — offline render of the editor to a PNG. It draws the real
 # NamEditorView into an image surface: no X server, no host, no window. The

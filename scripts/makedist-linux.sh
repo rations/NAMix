@@ -52,7 +52,7 @@ strip --strip-unneeded "$PKGLV2/NAMix.so" "$PKGLV2/NAMix_ui.so"
 # --exclude-libs do, so an "exactly these" rule over every symbol would fail on
 # an innocent std::vector. scripts/lv2-gate.sh explains what each of these is
 # for and checks the same things before install.
-lv2_exports_exactly() {
+exports_exactly() {
   local elf="$1" want="$2" got
   got="$(nm -D --defined-only "$elf" | awk '$2 == "T" { print $3 }' | sort | tr '\n' ' ')"
   got="$(echo $got)"
@@ -64,10 +64,12 @@ lv2_exports_exactly() {
     exit 1
   fi
 }
-lv2_exports_exactly "$PKGLV2/NAMix.so"    lv2_descriptor
-lv2_exports_exactly "$PKGLV2/NAMix_ui.so" lv2ui_descriptor
+PKGVST3SO="$PKGDIR/NAMix.vst3/Contents/${ARCH}-linux/NAMix.so"
+exports_exactly "$PKGVST3SO"           "GetPluginFactory ModuleEntry ModuleExit"
+exports_exactly "$PKGLV2/NAMix.so"    lv2_descriptor
+exports_exactly "$PKGLV2/NAMix_ui.so" lv2ui_descriptor
 
-for SO in "$PKGLV2/NAMix.so" "$PKGLV2/NAMix_ui.so"; do
+for SO in "$PKGVST3SO" "$PKGLV2/NAMix.so" "$PKGLV2/NAMix_ui.so"; do
   if [ "$(nm -D "$SO" | grep -c ' u ' || true)" -ne 0 ]; then
     echo "$(basename "$SO") exports an STB_GNU_UNIQUE symbol." >&2
     exit 1
