@@ -68,6 +68,9 @@ protected:
     //---from IPlugView---------------
     Steinberg::tresult PLUGIN_API onKeyDown(Steinberg::char16 key, Steinberg::int16 keyCode,
                                             Steinberg::int16 modifiers) SMTG_OVERRIDE;
+    // IPlugVST3View::checkSizeConstraint: clips the size into the editor's
+    // limits and accepts it, as the original does.
+    Steinberg::tresult PLUGIN_API checkSizeConstraint(Steinberg::ViewRect *rect) SMTG_OVERRIDE;
 
     //---from X11PlugView-------------
     void onAttached() SMTG_OVERRIDE;

@@ -1558,6 +1558,30 @@ void NamEditorView::onMouseWheel(int x, int y, int delta, unsigned mods)
 }
 
 //------------------------------------------------------------------------
+// Size
+//------------------------------------------------------------------------
+// IPlugVST3View::checkSizeConstraint and IEditorDelegate::ConstrainEditorResize:
+// each side is clipped on its own into PLUG_MIN_* .. PLUG_MAX_* (300x200 to
+// 2400x1600, the draw-scale limits times 600x400), and the answer is always
+// kResultTrue, where CPluginView's default answers kResultFalse. The limits
+// are in pixels, so they follow the content scale as requestResize does.
+tresult PLUGIN_API NamEditorView::checkSizeConstraint(ViewRect *rect)
+{
+    if (!rect)
+        return kInvalidArgument;
+    const float cs = contentScale() > 0.0f ? contentScale() : 1.0f;
+    const int minW = static_cast<int>(kWidth * kMinDrawScale * cs);
+    const int maxW = static_cast<int>(kWidth * kMaxDrawScale * cs);
+    const int minH = static_cast<int>(kHeight * kMinDrawScale * cs);
+    const int maxH = static_cast<int>(kHeight * kMaxDrawScale * cs);
+    const int w = std::clamp(static_cast<int>(rect->getWidth()), minW, maxW);
+    const int h = std::clamp(static_cast<int>(rect->getHeight()), minH, maxH);
+    rect->right = rect->left + w;
+    rect->bottom = rect->top + h;
+    return kResultTrue;
+}
+
+//------------------------------------------------------------------------
 // Keys
 //------------------------------------------------------------------------
 // The SDK's route: a host that passes keys to the view lands here, and one
