@@ -2,6 +2,7 @@
 
 #include "runloop.h"
 
+#include <X11/Xutil.h>
 #include <sys/select.h>
 
 #include <algorithm>
@@ -41,11 +42,59 @@ tresult PLUGIN_API RunLoop::queryInterface(const TUID iid, void **obj)
 }
 
 //------------------------------------------------------------------------
-// The editor is fixed-size, so a resize request should never arrive. Accepting
-// it silently would leave the window and the view disagreeing about the size.
-tresult PLUGIN_API RunLoop::resizeView(IPlugView * /*view*/, ViewRect * /*newSize*/)
+void RunLoop::setEditorWindow(::Window window, IPlugView *view)
 {
-    return kResultFalse;
+    mWindow = window;
+    mView = view;
+}
+
+//------------------------------------------------------------------------
+// The editor asks for a new size when its corner resizer is dragged or the
+// content scale changes. As the SDK's editorhost does
+// (public.sdk/samples/vst-hosting/editorhost/source/editorhost.cpp,
+// WindowController::resizeView): resize the host window, then tell the view
+// with onSize, and refuse a request made from inside our own onSize call.
+tresult PLUGIN_API RunLoop::resizeView(IPlugView *view, ViewRect *newSize)
+{
+    if (!view || !newSize || view != mView)
+        return kInvalidArgument;
+    if (!mDisplay || !mWindow)
+        return kInternalError;
+    const int w = newSize->getWidth(), h = newSize->getHeight();
+    if (w <= 0 || h <= 0)
+        return kInvalidArgument;
+    if (mInResize)
+        return kResultFalse;
+
+    ViewRect current;
+    if (view->getSize(&current) == kResultTrue && current.getWidth() == w &&
+        current.getHeight() == h)
+        return kResultTrue;
+
+    mInResize = true;
+    // The user cannot drag the window's frame (the view's canResize is
+    // false, as the original's PLUG_HOST_RESIZE 0), so the size stays pinned
+    // to whatever the editor asked for.
+    setFixedSize(mDisplay, mWindow, w, h);
+    XResizeWindow(mDisplay, mWindow, static_cast<unsigned>(w), static_cast<unsigned>(h));
+    XFlush(mDisplay);
+    ViewRect wanted(0, 0, w, h);
+    const tresult result = view->onSize(&wanted);
+    mInResize = false;
+    return result == kResultTrue ? kResultTrue : kResultFalse;
+}
+
+//------------------------------------------------------------------------
+void RunLoop::setFixedSize(::Display *display, ::Window window, int width, int height)
+{
+    XSizeHints *hints = XAllocSizeHints();
+    if (!hints)
+        return;
+    hints->flags = PMinSize | PMaxSize;
+    hints->min_width = hints->max_width = width;
+    hints->min_height = hints->max_height = height;
+    XSetWMNormalHints(display, window, hints);
+    XFree(hints);
 }
 
 //------------------------------------------------------------------------

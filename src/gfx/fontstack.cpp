@@ -50,6 +50,25 @@ void destroyFaceOwner(void *data)
     delete owner;
 }
 
+// The hhea metrics, which is what FreeType reports as ascender/descender/height
+// for a TrueType face and what the original's font stash reads too
+// (stbtt_GetFontVMetrics, or the same three FT_Face fields in its FreeType
+// build).
+FontMetrics metricsOf(FT_Face face)
+{
+    FontMetrics m;
+    const double asc = face->ascender, desc = face->descender;
+    const double height = asc - desc;
+    if (height <= 0.0 || face->units_per_EM == 0)
+        return m; // a face without usable metrics: keep the defaults
+    m.ascender = asc / height;
+    m.descender = desc / height;
+    const double lineGap = static_cast<double>(face->height) - height;
+    m.lineHeight = (height + lineGap) / height;
+    m.emPerHeight = static_cast<double>(face->units_per_EM) / height;
+    return m;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------
@@ -119,6 +138,10 @@ bool FontStack::load(const std::string &resourceDir)
     const std::string dir = resourceDir + "/fonts/";
     mTitle = loadFace(dir + "Michroma-Regular.ttf", true, &mTitleFt);
     mBody = loadFace(dir + "Roboto-Regular.ttf", false, &mBodyFt);
+    if (mTitleFt)
+        mTitleMetrics = metricsOf(static_cast<FT_Face>(mTitleFt));
+    if (mBodyFt)
+        mBodyMetrics = metricsOf(static_cast<FT_Face>(mBodyFt));
 
     return mTitleFt != nullptr && mBodyFt != nullptr;
 }

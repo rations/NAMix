@@ -326,8 +326,7 @@ tresult PLUGIN_API UiPeer::notify(Vst::IMessage *message)
 }
 
 //------------------------------------------------------------------------
-bool NamixLv2::instantiate(double rate, const char *bundlePath,
-                           const LV2_Feature *const *features)
+bool NamixLv2::instantiate(double rate, const char *bundlePath, const LV2_Feature *const *features)
 {
     (void)bundlePath; // the DSP loads no art; the UI does, from its own copy of this path
 
@@ -343,6 +342,10 @@ bool NamixLv2::instantiate(double rate, const char *bundlePath,
     }
 
     mUris.map(mMap);
+    // The reply path is ready before the processor exists: setupProcessing() already reports the
+    // latency to the editor, and a reply forged into an unsized buffer is dropped.
+    mReplyScratch.resize(AtomRing::kSlotBytes);
+    lv2_atom_forge_init(&mReplyForge, mMap);
     mAtomInt = mMap->map(mMap->handle, LV2_ATOM__Int);
     mAtomLong = mMap->map(mMap->handle, LV2_ATOM__Long);
     mAtomChunk = mMap->map(mMap->handle, LV2_ATOM__Chunk);
@@ -452,8 +455,6 @@ bool NamixLv2::instantiate(double rate, const char *bundlePath,
         mControlSeen[i] = false;
     }
 
-    mReplyScratch.resize(AtomRing::kSlotBytes);
-    lv2_atom_forge_init(&mReplyForge, mMap);
     lv2_atom_forge_init(&mOutForge, mMap);
 
     mMessageRunning.store(true, std::memory_order_release);
@@ -637,7 +638,7 @@ void NamixLv2::run(std::uint32_t nframes)
     mData.numSamples = static_cast<int32>(nframes);
     mProcessor->process(mData);
 
-    // The feedback block: the two meters. The processor publishes them through the output
+    // The feedback block: the three meter bars. The processor publishes them through the output
     // parameter queue every block, and the ui:portNotification declarations in the TTL are what
     // carry them on to the editor.
     const int32 changed = mOutputChanges.getParameterCount();

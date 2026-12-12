@@ -300,6 +300,7 @@ public:
 
 private:
     void applySizeHints();
+    void applySizeHints(int width, int height);
 
     HostApp mHostApp;
     Lv2ComponentHandler mHandler;
@@ -444,25 +445,33 @@ void NamixUi::close()
 // XSizeHints and clamps its allocation to them before resizing us (src/x11_in_gtk3.c,
 // forward_size_request).
 //
-// This editor is a fixed size, so min == max == the editor's own rectangle. X11PlugView does not
-// override canResize, which means CPluginView::canResize returns kResultFalse and the VST3 build
-// tells its host exactly the same thing.
+// The host cannot drag the editor to a new size, so min == max == the editor's own rectangle.
+// X11PlugView does not override canResize, which means CPluginView::canResize returns
+// kResultFalse and the VST3 build tells its host exactly the same thing (the original's
+// PLUG_HOST_RESIZE is 0). The editor resizes itself (corner resizer, content scale) through
+// resizeView, and the hints move with it.
 void NamixUi::applySizeHints()
 {
-    if (!mHintDisplay || !mView)
+    if (!mView)
+        return;
+    ViewRect size = {};
+    if (mView->getSize(&size) != kResultOk)
+        return;
+    applySizeHints(size.getWidth(), size.getHeight());
+}
+
+void NamixUi::applySizeHints(int width, int height)
+{
+    if (!mHintDisplay || !mView || width <= 0 || height <= 0)
         return;
     const ::Window window = mView->nativeWindow();
     if (!window)
         return;
 
-    ViewRect size = {};
-    if (mView->getSize(&size) != kResultOk)
-        return;
-
     XSizeHints hints = {};
     hints.flags = PMinSize | PMaxSize;
-    hints.min_width = hints.max_width = size.getWidth();
-    hints.min_height = hints.max_height = size.getHeight();
+    hints.min_width = hints.max_width = width;
+    hints.min_height = hints.max_height = height;
     XSetWMNormalHints(mHintDisplay, window, &hints);
     XFlush(mHintDisplay);
 }
@@ -471,8 +480,9 @@ void NamixUi::applySizeHints()
 bool NamixUi::resizeTo(int width, int height)
 {
     // Hints BEFORE the request, so a host that clamps has the new limits to clamp against rather
-    // than the outgoing ones.
-    applySizeHints();
+    // than the outgoing ones. The view still reports its old size here (onSize comes after), so
+    // the new size is passed in.
+    applySizeHints(width, height);
     if (mResize && mResize->ui_resize)
         mResize->ui_resize(mResize->handle, width, height);
     return true;
@@ -542,7 +552,7 @@ void NamixUi::portEvent(std::uint32_t port, std::uint32_t size, std::uint32_t fo
             return;
         }
         if (port >= kPortFeedbackFirst && port < kPortLatency) {
-            // The two meters. These reach the UI only because the bundle asks for them with
+            // The meters. These reach the UI only because the bundle asks for them with
             // ui:portNotification — the UI extension says a host calls port_event for control
             // INPUTS by default, and without those declarations this block would never run while
             // everything else worked. They are already normalized: the processor publishes them

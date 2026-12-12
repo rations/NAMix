@@ -1,5 +1,6 @@
 // NAMix edit controller — parameters plus the INamFileLoader interface that
-// lets GUI-less hosts load .nam models and .wav impulse responses.
+// lets GUI-less hosts load .nam models and cabs (.wav impulse responses or
+// .nam cab models).
 
 #pragma once
 
@@ -68,8 +69,37 @@ public:
         return mCaps;
     }
 
+    // Whether the last load into a slot failed, and which file it was. Held
+    // here for the same reason as the caps: a reopened editor must still show
+    // it.
+    bool loadFailed(bool model, std::string &path) const;
+    // The error of a failed load the user asked for, once: the editor shows it
+    // and it is gone. Returns false when there is none waiting.
+    bool takeLoadError(std::string &title, std::string &text);
+
+    // The editor's draw scale, as its corner resizer last left it. Kept here
+    // so an editor closed and reopened comes back at that size, as the
+    // original's IGEditorDelegate keeps mLastScale; like the original, it is
+    // not saved with the state.
+    float editorScale() const
+    {
+        return mEditorScale;
+    }
+    void setEditorScale(float scale)
+    {
+        mEditorScale = scale;
+    }
+
+    // The plug-in format the About box names, as the original's GetAPIStr()
+    // does: "VST3", "LV2", or "APP" in the standalone.
+    const char *apiName() const
+    {
+        return mApiName;
+    }
+
 private:
-    void retitleParam(Steinberg::Vst::ParamID tag, const char *title);
+    void handleLoadResult(Steinberg::Vst::IAttributeList *attrs);
+    void updateLatency(bool restart);
     Steinberg::tresult sendPath(const char *messageID, const Steinberg::char8 *path);
     static Steinberg::tresult copyPath(const std::string &src, Steinberg::char8 *buffer,
                                        Steinberg::int32 bufferSize);
@@ -78,7 +108,22 @@ private:
     std::string mIrPath;
     // Last capabilities reported by the processor.
     ModelCaps mCaps;
+    struct LoadStatus {
+        bool failed = false;
+        std::string failedPath;
+    };
+    LoadStatus mLoadStatus[2]; // [0] model, [1] cab
+    struct LoadError {
+        bool pending = false;
+        std::string title, text;
+    };
+    LoadError mLoadError;
+    // Latency figures last reported by the processor, and the sum last
+    // reported to the host (session-rate samples).
+    Steinberg::int32 mModelLatency = 0, mCabLatency = 0, mReportedLatency = 0;
     NamEditorView *mView = nullptr; // live editor, host UI/run-loop thread only
+    float mEditorScale = 1.0f;
+    const char *mApiName = "VST3";
 };
 
 } // namespace NAMix

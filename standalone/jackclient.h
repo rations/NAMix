@@ -93,6 +93,10 @@ public:
     {
         return mOutputMeter.load(std::memory_order_relaxed);
     }
+    double outputMeterRight() const
+    {
+        return mOutputMeterRight.load(std::memory_order_relaxed);
+    }
 
 private:
     static int processTrampoline(jack_nframes_t nframes, void *arg);
@@ -113,6 +117,7 @@ private:
 
     std::atomic<double> mInputMeter{0.0};
     std::atomic<double> mOutputMeter{0.0};
+    std::atomic<double> mOutputMeterRight{0.0};
 
     // Buffer-size handshake. mCycle is bumped by the audio thread on every
     // callback, suspended or not, which is how the UI thread knows a call it

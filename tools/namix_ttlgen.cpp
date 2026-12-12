@@ -3,7 +3,7 @@
 //
 // WHY THIS IS A TOOL AND NOT A FILE. An LV2 bundle's TTL states every parameter's range, default,
 // step count and name. Those already exist, once, in src/namcontroller.cpp and src/namids.h — so a
-// hand-written TTL would be a second copy of thirteen parameters, kept in step by nobody. This
+// hand-written TTL would be a second copy of fourteen parameters, kept in step by nobody. This
 // links the real controller, asks it, and writes down what it says.
 //
 // WHAT IT CHECKS BEFORE IT WRITES, and each of these is a way the LV2 build could otherwise go
@@ -443,8 +443,10 @@ bool writePluginTtl(const std::string &path, const std::vector<PortInfo> &ports)
         fprintf(f, " , ");
     }
 
-    static const char *kFeedbackNames[kFeedbackCount] = {"Input Meter", "Output Meter"};
-    static const char *kFeedbackSymbols[kFeedbackCount] = {"input_meter", "output_meter"};
+    static const char *kFeedbackNames[kFeedbackCount] = {"Input Meter", "Output Meter",
+                                                         "Output Meter Right"};
+    static const char *kFeedbackSymbols[kFeedbackCount] = {"input_meter", "output_meter",
+                                                           "output_meter_right"};
     for (int i = 0; i < kFeedbackCount; ++i) {
         fprintf(f,
                 "[\n\t\ta lv2:OutputPort ,\n\t\t\tlv2:ControlPort ;\n\t\tlv2:index %u ;\n"

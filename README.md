@@ -183,8 +183,9 @@ the export surface, the port table read back through lilv, the
 bash scripts/lv2-gate.sh --model ~/path/to/some-capture.nam
 ```
 
-To render the editor panel to a PNG without a host or an X server — useful for
-checking the layout after changing `src/namgeometry.h`:
+To render the editor panel to a PNG without a host or an X server — the real
+editor, drawn offscreen, for setting beside the original plug-in's panel (an
+optional third argument renders at a scale, e.g. `2` for the @2x art):
 
 ```bash
 ./build/panelrender /tmp/panel.png resources
@@ -203,7 +204,12 @@ bash scripts/makedist-linux.sh
 1. Load a `.nam` model file by clicking the **model** row; an in-plugin browser
    opens. The `<` and `>` arrows step through the other models in the same
    folder, and the **✕** clears the current one.
-2. Optionally load an impulse response (`.wav`) on the **IR** row the same way.
+   Models with mono or stereo output both work; a stereo model fills both
+   output channels. A file that fails to load reads **(FAILED)** in its row,
+   and a message explains why.
+2. Optionally load a cab on the **cab** row the same way: an impulse response
+   (`.wav`, mono or stereo) or a `.nam` cab model. The icon to the left of the
+   row switches the cab on and off.
 3. Adjust **Input**, **Output**, and tone-stack knobs (**Bass**, **Middle**,
    **Treble**) by dragging vertically, or with the mouse wheel.
 4. The **EQ** toggle enables or disables the tone stack.
@@ -217,7 +223,7 @@ bash scripts/makedist-linux.sh
 
 Hosts without a GUI can still load models: the edit controller implements a
 small `INamFileLoader` interface, discoverable through `queryInterface`, that
-takes model and IR paths directly.
+takes model and cab paths directly.
 
 ---
 

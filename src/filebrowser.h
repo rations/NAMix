@@ -43,10 +43,14 @@ public:
         return mChosen;
     }
 
-    // `extension` is without the dot ("nam", "wav"). `startPath` may be a file
+    // `extension` is one or more extensions without the dot, separated by
+    // spaces ("nam", "wav nam"), matched case-insensitively. `startPath` may be a file
     // (its directory is used), a directory, or empty (falls back to $HOME).
     void open(const std::string &startPath, const std::string &extension, const std::string &title);
     void close();
+
+    // Whether `name` ends in one of the space-separated `extensions`.
+    static bool matchesExtension(const std::string &name, const std::string &extensions);
 
     void draw(Canvas &c);
     Result handleClick(float x, float y);
